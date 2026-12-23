@@ -30,6 +30,8 @@ services:
     volumes:
       - /opt/stacks/shared-media-cache:/shared-media-cache:ro
     restart: unless-stopped
+    # The bot waits up to 20 seconds for vido deliveries before it exits.
+    stop_grace_period: 30s
     networks:
       - searchy_net
       - core_net
@@ -39,7 +41,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      # Covers the two-minute Telegram Bot API warm-up retry window.
+      start_period: 2m30s
 
 networks:
   searchy_net:

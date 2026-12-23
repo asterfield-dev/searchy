@@ -25,6 +25,8 @@ services:
       searxng:
         condition: service_started
     restart: unless-stopped
+    # The bot waits up to 20 seconds for vido deliveries before it exits.
+    stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "/usr/local/bin/searchy", "-healthcheck"]
       interval: 30s
