@@ -60,6 +60,36 @@ func TestLanguageLookupCutShortIsNotRemembered(t *testing.T) {
 	}
 }
 
+// Core keeps one claim per bot and user, and the detected language is written to
+// the same place as the picked one.
+func TestStartDoesNotOverwriteALanguageItCouldNotRead(t *testing.T) {
+	for _, hangs := range []bool{true, false} {
+		postgres := newFakePostgres(t, func(sql string) ([]string, error) {
+			if hangs && strings.Contains(sql, "effective_language") {
+				return nil, errHang
+			}
+			return nil, nil
+		})
+		h := &Handlers{langCache: newLangCache(), core: postgres.core(t)}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		if !hangs {
+			ctx = context.Background()
+		}
+		if got := h.onStart(ctx, &tg.User{ID: 42, LanguageCode: "de"}); got != "de" {
+			t.Errorf("language = %q, want the Telegram hint", got)
+		}
+		cancel()
+		if hangs {
+			time.Sleep(50 * time.Millisecond)
+			if postgres.count("set_language") != 0 {
+				t.Error("wrote a detected language without knowing the saved one")
+			}
+			continue
+		}
+		eventually(t, "a new user's language to be saved", func() bool { return postgres.count("set_language") == 1 })
+	}
+}
+
 func TestPerUserCachesAreBounded(t *testing.T) {
 	languages := newLangCache()
 	stats := newStatsCache(time.Minute)
