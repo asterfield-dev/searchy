@@ -27,9 +27,10 @@ const (
 	suggestTimeout   = time.Second
 	aheadTimeout     = 2 * time.Second
 	aheadPause       = 5 * time.Minute
-	// Sustained rate and burst of guessed searches, across all users.
-	aheadInterval = 2 * time.Second
-	aheadBurst    = 12
+	// Sustained rate and burst of guessed searches, across all users. Somebody
+	// typing without a break uses about one a second; a guess is two requests.
+	aheadInterval = time.Second
+	aheadBurst    = 20
 )
 
 type aheadState struct {
