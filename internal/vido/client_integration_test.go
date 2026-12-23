@@ -3,6 +3,7 @@ package vido
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -36,6 +37,8 @@ func TestBridgeLeastPrivilegeLifecycle(t *testing.T) {
 	defer bridge.Close()
 
 	chatID := int64(-100515151)
+	// Request keys are unique for good, so a second run needs its own.
+	run := fmt.Sprintf("integration:%d:", time.Now().UnixNano())
 	token, err := bridge.MintIntent(ctx, Intent{
 		OwnerUserID:   515151,
 		Kind:          "video",
@@ -85,14 +88,14 @@ func TestBridgeLeastPrivilegeLifecycle(t *testing.T) {
 	}
 	_, err = bridge.Enqueue(ctx, EnqueueArgs{
 		Token: token, ActorID: 999999, ChatID: chatID, MessageID: 91,
-		RequestKey: "integration:wrong-owner",
+		RequestKey: run + "wrong-owner",
 	})
 	if !errors.Is(err, ErrNotOwner) {
 		t.Fatalf("wrong owner error = %v", err)
 	}
 	state, err := bridge.Enqueue(ctx, EnqueueArgs{
 		Token: token, ActorID: 515151, ChatID: chatID, MessageID: 91,
-		RequestKey: "integration:searchy",
+		RequestKey: run + "searchy",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +105,7 @@ func TestBridgeLeastPrivilegeLifecycle(t *testing.T) {
 	}
 	replay, err := bridge.Enqueue(ctx, EnqueueArgs{
 		Token: token, ActorID: 515151, ChatID: chatID, MessageID: 91,
-		RequestKey: "integration:searchy-replay",
+		RequestKey: run + "searchy-replay",
 	})
 	if err != nil || replay.JobID != state.JobID {
 		t.Fatalf("replay = %+v, %v", replay, err)
@@ -110,4 +113,63 @@ func TestBridgeLeastPrivilegeLifecycle(t *testing.T) {
 	if _, err := bridge.pool.Exec(ctx, "SELECT count(*) FROM vido.bridge_jobs"); err == nil {
 		t.Fatal("searchy_core unexpectedly read a private bridge table")
 	}
+}
+
+func TestMintIntentsKeepsTheIntentsCoreAccepts(t *testing.T) {
+	databaseURL := os.Getenv("SEARCHY_BRIDGE_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("requires disposable bridge Postgres")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	bridge, err := Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	owner, chat := int64(515152), int64(-100515152)
+	intents := make([]Intent, 12)
+	for i := range intents {
+		intents[i] = Intent{
+			OwnerUserID: owner, Kind: "video", DeliveryMode: "searchy_chat",
+			SourceURL: fmt.Sprintf("https://example.com/video/%d", i),
+			Platform:  "other", SourceSurface: "searchy_chat", OriginChatID: &chat,
+		}
+	}
+	usable := func(tokens []string, want int) {
+		t.Helper()
+		if len(tokens) != len(intents) {
+			t.Fatalf("%d tokens for %d intents", len(tokens), len(intents))
+		}
+		seen := map[string]bool{"": true}
+		for i, token := range tokens {
+			if seen[token] {
+				continue
+			}
+			seen[token] = true
+			if err := bridge.BindIntentMessage(ctx, token, owner, chat, 100+i); err != nil {
+				t.Errorf("token %d is not a stored intent: %v", i, err)
+			}
+		}
+		if got := len(seen) - 1; got != want {
+			t.Errorf("%d usable tokens, want %d", got, want)
+		}
+	}
+
+	tokens, err := bridge.MintIntents(ctx, intents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usable(tokens, 12)
+
+	intents[5].SourceURL = "" // core refuses an intent without a source
+	tokens, err = bridge.MintIntents(ctx, intents)
+	if err == nil {
+		t.Error("the refused intent was not reported")
+	}
+	if len(tokens) == 12 && tokens[5] != "" {
+		t.Error("the refused intent has a token")
+	}
+	usable(tokens, 11)
 }

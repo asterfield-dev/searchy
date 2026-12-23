@@ -42,15 +42,10 @@ searchy queries image and video sources itself and answers right in the chat:
 
 ## Status
 
-| Channel | Version | Meaning |
-|:--|:--|:--|
-| Stable | `v0.2.3` | Existing SearXNG-based release; see the changelog |
-| Pre-release | `v1.0.0-alpha.2` | Native backend by default, with SearXNG fallback and switchback |
-
-The alpha runs on the main searchy instance for testing. Inline paging, DM and
-group search and vido delivery have not yet been checked live in Telegram. See
-[`docs/versioning.md`](docs/versioning.md) for the version line and
-[`CHANGELOG.md`](CHANGELOG.md) for release history.
+The stable version is `v1.0.1`: native search by default, with SearXNG as an
+optional fallback. Work in progress is on `dev` and under `## Unreleased` in
+[`CHANGELOG.md`](CHANGELOG.md). See [`docs/versioning.md`](docs/versioning.md)
+for what the version numbers mean.
 
 ---
 
@@ -285,6 +280,9 @@ model.
 - Searching means asking Bing, DuckDuckGo and Wikimedia, so they receive the
   query, without the user's Telegram identity. With `SEARCH_AHEAD` on, Bing also
   receives unfinished queries and their likely completions.
+- searchy opens some found pictures itself to see whether Telegram could send
+  them, and downloads covers for the grid. Those image hosts see the address of
+  the server and a request for a public picture, not the query or the user.
 - Analytics rows key on the Telegram user id with no query, title, or URL.
 - Both databases are optional; with neither configured, nothing is persisted.
 

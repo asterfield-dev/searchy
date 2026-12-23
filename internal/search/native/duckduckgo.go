@@ -285,6 +285,7 @@ func (d *duckSource) SearchSource(ctx context.Context, request search.SourceRequ
 	if page.Degraded && len(page.Results) == 0 {
 		return search.SourcePage{}, errResponse
 	}
+	page.Results = safeResults(page.Results, d.ddg.safe)
 	if consumed < len(response.Results) {
 		cursor.Skip = consumed
 		page.NextCursor = encodeDuckCursor(cursor)

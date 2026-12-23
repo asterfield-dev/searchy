@@ -22,7 +22,14 @@ var (
 	ErrExpired      = errors.New("vido intent expired")
 	ErrNotOwner     = errors.New("vido intent belongs to another user")
 	ErrWrongContext = errors.New("vido intent used from a different message")
+
+	errUnavailable = errors.New("vido bridge unavailable")
 )
+
+// callTimeout bounds one bridge call. The delivery and notification workers
+// call with the process context, and a connection that dies without a reset
+// would otherwise hold them until TCP gives up, a quarter of an hour later.
+const callTimeout = 5 * time.Second
 
 type Bridge struct {
 	pool *pgxpool.Pool
@@ -58,6 +65,16 @@ func (b *Bridge) Close() {
 
 func (b *Bridge) Ready() bool { return b != nil && b.pool != nil }
 
+// queryRow runs one bridge function that answers with one row.
+func (b *Bridge) queryRow(ctx context.Context, sql string, args []any, dest ...any) error {
+	if !b.Ready() {
+		return errUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return b.pool.QueryRow(ctx, sql, args...).Scan(dest...)
+}
+
 func (b *Bridge) Healthy(ctx context.Context) bool {
 	return b.Ready() && b.pool.Ping(ctx) == nil
 }
@@ -88,26 +105,80 @@ type User struct {
 
 func (b *Bridge) MintIntent(ctx context.Context, in Intent) (string, error) {
 	if !b.Ready() {
-		return "", errors.New("vido bridge unavailable")
-	}
-	if in.TTL <= 0 {
-		in.TTL = 6 * time.Hour
+		return "", errUnavailable
 	}
 	token, err := newToken()
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256([]byte(token))
-	_, err = b.pool.Exec(ctx, `SELECT vido.create_download_intent(
-		$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-		digest[:], in.OwnerUserID, in.Kind, in.DeliveryMode, in.SourceURL,
-		in.Platform, in.SourceSurface, time.Now().Add(in.TTL), in.OriginChatID,
-		nilString(in.Username), nilString(in.FirstName), nilString(in.LastName),
-		nilString(in.TelegramLang), in.ParentJobID)
-	if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	if _, err := b.pool.Exec(ctx, mintSQL, mintArgs(token, in)...); err != nil {
 		return "", fmt.Errorf("mint vido intent: %w", err)
 	}
 	return token, nil
+}
+
+// MintIntents creates the intents of one answer in one round trip and one
+// commit. Minting them one by one, even in parallel, takes as many commits as
+// there are intents, and those queue up: each one updates the same row of the
+// owner in core.
+//
+// The tokens match the intents by index. If core refuses an intent, its token
+// is empty, the others are still made, and err is the first refusal. If core
+// does not answer there are no tokens.
+func (b *Bridge) MintIntents(ctx context.Context, intents []Intent) ([]string, error) {
+	if !b.Ready() {
+		return nil, errUnavailable
+	}
+	if len(intents) == 0 {
+		return nil, nil
+	}
+	tokens := make([]string, len(intents))
+	batch := &pgx.Batch{}
+	for i, in := range intents {
+		token, err := newToken()
+		if err != nil {
+			return nil, err
+		}
+		tokens[i] = token
+		batch.Queue(mintSQL, mintArgs(token, in)...)
+	}
+	batchCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	err := b.pool.SendBatch(batchCtx, batch).Close()
+	if err == nil {
+		return tokens, nil
+	}
+	var refused *pgconn.PgError
+	if !errors.As(err, &refused) {
+		return nil, fmt.Errorf("mint vido intents: %w", err)
+	}
+	// The batch is one transaction, so one refused intent took the rest with it.
+	var first error
+	for i, in := range intents {
+		token, err := b.MintIntent(ctx, in)
+		if err != nil && first == nil {
+			first = err
+		}
+		tokens[i] = token
+	}
+	return tokens, first
+}
+
+const mintSQL = `SELECT vido.create_download_intent(
+	$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
+
+func mintArgs(token string, in Intent) []any {
+	if in.TTL <= 0 {
+		in.TTL = 6 * time.Hour
+	}
+	return []any{
+		tokenHash(token), in.OwnerUserID, in.Kind, in.DeliveryMode, in.SourceURL,
+		in.Platform, in.SourceSurface, time.Now().Add(in.TTL), in.OriginChatID,
+		nilString(in.Username), nilString(in.FirstName), nilString(in.LastName),
+		nilString(in.TelegramLang), in.ParentJobID,
+	}
 }
 
 type SharedDMIntentArgs struct {
@@ -122,7 +193,7 @@ type SharedDMIntentArgs struct {
 // to searchy.
 func (b *Bridge) MintSharedDMIntent(ctx context.Context, a SharedDMIntentArgs) (string, error) {
 	if !b.Ready() {
-		return "", errors.New("vido bridge unavailable")
+		return "", errUnavailable
 	}
 	token, err := newToken()
 	if err != nil {
@@ -130,12 +201,12 @@ func (b *Bridge) MintSharedDMIntent(ctx context.Context, a SharedDMIntentArgs) (
 	}
 	newDigest := tokenHash(token)
 	var ok bool
-	err = b.pool.QueryRow(ctx, `SELECT vido.create_shared_vido_intent(
+	err = b.queryRow(ctx, `SELECT vido.create_shared_vido_intent(
 		$1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		tokenHash(a.SourceToken), newDigest, a.Actor.ID, a.ChatID, a.MessageID,
-		nilString(a.Actor.Username), nilString(a.Actor.FirstName),
-		nilString(a.Actor.LastName), nilString(a.Actor.LanguageCode),
-	).Scan(&ok)
+		[]any{tokenHash(a.SourceToken), newDigest, a.Actor.ID, a.ChatID, a.MessageID,
+			nilString(a.Actor.Username), nilString(a.Actor.FirstName),
+			nilString(a.Actor.LastName), nilString(a.Actor.LanguageCode)},
+		&ok)
 	if err != nil {
 		return "", classifyIntentError(err)
 	}
@@ -147,13 +218,14 @@ func (b *Bridge) MintSharedDMIntent(ctx context.Context, a SharedDMIntentArgs) (
 
 func (b *Bridge) BindIntentMessage(ctx context.Context, token string, owner, chatID int64, messageID int) error {
 	if !b.Ready() {
-		return errors.New("vido bridge unavailable")
+		return errUnavailable
 	}
 	digest := tokenHash(token)
 	var ok bool
-	if err := b.pool.QueryRow(ctx,
+	if err := b.queryRow(ctx,
 		`SELECT vido.bind_intent_message($1,$2,$3,$4)`,
-		digest, owner, chatID, messageID).Scan(&ok); err != nil {
+		[]any{digest, owner, chatID, messageID},
+		&ok); err != nil {
 		return fmt.Errorf("bind vido intent: %w", err)
 	}
 	if !ok {
@@ -182,13 +254,13 @@ type JobState struct {
 
 func (b *Bridge) Enqueue(ctx context.Context, a EnqueueArgs) (JobState, error) {
 	if !b.Ready() {
-		return JobState{}, errors.New("vido bridge unavailable")
+		return JobState{}, errUnavailable
 	}
 	var state JobState
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT job_id, job_status, activity_stage FROM vido.enqueue_searchy_job($1,$2,$3,$4,$5,$6)`,
-		tokenHash(a.Token), a.ActorID, a.ChatID, nullableInt(a.ThreadID), a.MessageID, a.RequestKey,
-	).Scan(&state.JobID, &state.Status, &state.ActivityStage)
+		[]any{tokenHash(a.Token), a.ActorID, a.ChatID, nullableInt(a.ThreadID), a.MessageID, a.RequestKey},
+		&state.JobID, &state.Status, &state.ActivityStage)
 	if err != nil {
 		return JobState{}, classifyIntentError(err)
 	}
@@ -197,13 +269,13 @@ func (b *Bridge) Enqueue(ctx context.Context, a EnqueueArgs) (JobState, error) {
 
 func (b *Bridge) EnqueueRetry(ctx context.Context, a EnqueueArgs) (JobState, error) {
 	if !b.Ready() {
-		return JobState{}, errors.New("vido bridge unavailable")
+		return JobState{}, errUnavailable
 	}
 	var state JobState
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT job_id, job_status, activity_stage FROM vido.enqueue_searchy_retry_job($1,$2,$3,$4,$5,$6)`,
-		tokenHash(a.Token), a.ActorID, a.ChatID, nullableInt(a.ThreadID), a.MessageID, a.RequestKey,
-	).Scan(&state.JobID, &state.Status, &state.ActivityStage)
+		[]any{tokenHash(a.Token), a.ActorID, a.ChatID, nullableInt(a.ThreadID), a.MessageID, a.RequestKey},
+		&state.JobID, &state.Status, &state.ActivityStage)
 	if err != nil {
 		return JobState{}, classifyIntentError(err)
 	}
@@ -212,15 +284,16 @@ func (b *Bridge) EnqueueRetry(ctx context.Context, a EnqueueArgs) (JobState, err
 
 func (b *Bridge) JobStage(ctx context.Context, jobID int64) (JobState, error) {
 	if !b.Ready() {
-		return JobState{}, errors.New("vido bridge unavailable")
+		return JobState{}, errUnavailable
 	}
 	var state JobState
 	state.JobID = jobID
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT job_status, activity_stage, COALESCE(error_reason,''),
 		        COALESCE(user_message_key,''), retryable
-		 FROM vido.get_searchy_job_stage($1)`, jobID,
-	).Scan(&state.Status, &state.ActivityStage, &state.ErrorReason, &state.MessageKey, &state.Retryable)
+		 FROM vido.get_searchy_job_stage($1)`,
+		[]any{jobID},
+		&state.Status, &state.ActivityStage, &state.ErrorReason, &state.MessageKey, &state.Retryable)
 	return state, err
 }
 
@@ -241,11 +314,12 @@ func (b *Bridge) ClaimDelivery(ctx context.Context, workerID string, leaseSecond
 	var d Delivery
 	var threadID, originMessageID *int
 	var raw json.RawMessage
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT job_id, owner_user_id, target_chat_id, target_thread_id,
 		        origin_message_id, delivery_plan, delivered_operation_ids
-		 FROM vido.claim_searchy_delivery($1,$2)`, workerID, leaseSeconds,
-	).Scan(&d.JobID, &d.OwnerUserID, &d.TargetChatID, &threadID, &originMessageID, &raw, &d.DeliveredOps)
+		 FROM vido.claim_searchy_delivery($1,$2)`,
+		[]any{workerID, leaseSeconds},
+		&d.JobID, &d.OwnerUserID, &d.TargetChatID, &threadID, &originMessageID, &raw, &d.DeliveredOps)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -266,10 +340,10 @@ func (b *Bridge) ClaimDelivery(ctx context.Context, workerID string, leaseSecond
 
 func (b *Bridge) BeginOperation(ctx context.Context, workerID string, jobID int64, op Operation) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT vido.begin_searchy_operation($1,$2,$3,$4)`,
-		workerID, jobID, op.OperationID, op.Type,
-	).Scan(&ok)
+		[]any{workerID, jobID, op.OperationID, op.Type},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("begin vido operation: %w", err)
 	}
@@ -281,9 +355,10 @@ func (b *Bridge) BeginOperation(ctx context.Context, workerID string, jobID int6
 
 func (b *Bridge) RenewDelivery(ctx context.Context, workerID string, jobID int64, leaseSeconds int) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
-		`SELECT vido.renew_searchy_delivery($1,$2,$3)`, workerID, jobID, leaseSeconds,
-	).Scan(&ok)
+	err := b.queryRow(ctx,
+		`SELECT vido.renew_searchy_delivery($1,$2,$3)`,
+		[]any{workerID, jobID, leaseSeconds},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("renew vido delivery: %w", err)
 	}
@@ -295,9 +370,10 @@ func (b *Bridge) RenewDelivery(ctx context.Context, workerID string, jobID int64
 
 func (b *Bridge) RejectDelivery(ctx context.Context, workerID string, jobID int64, reason string) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
-		`SELECT vido.reject_searchy_delivery($1,$2,$3)`, workerID, jobID, reason,
-	).Scan(&ok)
+	err := b.queryRow(ctx,
+		`SELECT vido.reject_searchy_delivery($1,$2,$3)`,
+		[]any{workerID, jobID, reason},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("reject vido delivery: %w", err)
 	}
@@ -326,11 +402,12 @@ func (b *Bridge) ClaimNotification(ctx context.Context, workerID string, leaseSe
 	var n Notification
 	var threadID, originMessageID *int
 	var retryToken *string
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT job_id, owner_user_id, target_chat_id, target_thread_id,
 		        origin_message_id, job_status, user_message_key, language, retry_token
-		 FROM vido.claim_searchy_notification($1,$2)`, workerID, leaseSeconds,
-	).Scan(&n.JobID, &n.OwnerUserID, &n.TargetChatID, &threadID, &originMessageID,
+		 FROM vido.claim_searchy_notification($1,$2)`,
+		[]any{workerID, leaseSeconds},
+		&n.JobID, &n.OwnerUserID, &n.TargetChatID, &threadID, &originMessageID,
 		&n.Status, &n.MessageKey, &n.Language, &retryToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -352,9 +429,10 @@ func (b *Bridge) ClaimNotification(ctx context.Context, workerID string, leaseSe
 
 func (b *Bridge) AckNotification(ctx context.Context, workerID string, jobID int64, status string) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
-		`SELECT vido.ack_searchy_notification($1,$2,$3)`, workerID, jobID, status,
-	).Scan(&ok)
+	err := b.queryRow(ctx,
+		`SELECT vido.ack_searchy_notification($1,$2,$3)`,
+		[]any{workerID, jobID, status},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("ack vido notification: %w", err)
 	}
@@ -391,10 +469,10 @@ func (b *Bridge) AckOperation(ctx context.Context, workerID string, jobID int64,
 		return err
 	}
 	var ok bool
-	err = b.pool.QueryRow(ctx,
+	err = b.queryRow(ctx,
 		`SELECT vido.ack_searchy_operation($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb)`,
-		workerID, jobID, op.OperationID, op.Type, messageID, resultJSON, refJSON,
-	).Scan(&ok)
+		[]any{workerID, jobID, op.OperationID, op.Type, messageID, resultJSON, refJSON},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("ack vido operation: %w", err)
 	}
@@ -406,10 +484,10 @@ func (b *Bridge) AckOperation(ctx context.Context, workerID string, jobID int64,
 
 func (b *Bridge) FailOperation(ctx context.Context, workerID string, jobID int64, op Operation, reason string, unknown bool) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
+	err := b.queryRow(ctx,
 		`SELECT vido.fail_searchy_operation($1,$2,$3,$4,$5,$6)`,
-		workerID, jobID, op.OperationID, op.Type, reason, unknown,
-	).Scan(&ok)
+		[]any{workerID, jobID, op.OperationID, op.Type, reason, unknown},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("fail vido operation: %w", err)
 	}
@@ -421,9 +499,10 @@ func (b *Bridge) FailOperation(ctx context.Context, workerID string, jobID int64
 
 func (b *Bridge) FinishDelivery(ctx context.Context, workerID string, jobID int64) error {
 	var ok bool
-	err := b.pool.QueryRow(ctx,
-		`SELECT vido.finish_searchy_delivery($1,$2)`, workerID, jobID,
-	).Scan(&ok)
+	err := b.queryRow(ctx,
+		`SELECT vido.finish_searchy_delivery($1,$2)`,
+		[]any{workerID, jobID},
+		&ok)
 	if err != nil {
 		return fmt.Errorf("finish vido delivery: %w", err)
 	}
@@ -435,8 +514,10 @@ func (b *Bridge) FinishDelivery(ctx context.Context, workerID string, jobID int6
 
 func (b *Bridge) InvalidateFileRef(ctx context.Context, fileID string) error {
 	var ignored bool
-	if err := b.pool.QueryRow(ctx,
-		`SELECT vido.invalidate_searchy_file_ref($1)`, fileID).Scan(&ignored); err != nil {
+	if err := b.queryRow(ctx,
+		`SELECT vido.invalidate_searchy_file_ref($1)`,
+		[]any{fileID},
+		&ignored); err != nil {
 		return fmt.Errorf("invalidate vido file ref: %w", err)
 	}
 	return nil

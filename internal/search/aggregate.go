@@ -145,7 +145,7 @@ func (a *Aggregator) search(ctx context.Context, query string, cats []Category, 
 
 	fallbackUsed := false
 	var fallbackErr error
-	if language != "en" && len(weakCats) > 0 && !(coreErr != nil && discoveryErr != nil) {
+	if language != "en" && len(weakCats) > 0 {
 		fallbackUsed = true
 		fallback, err := a.provider.Search(ctx, SearchRequest{
 			Query: query, Categories: weakCats, Page: page, Language: "en", Pool: PoolCore,
@@ -264,6 +264,7 @@ func mergeMedia(dst *MediaResult, src MediaResult) {
 	if mediaQuality(src) > mediaQuality(*dst) {
 		dst.MediaURL = src.MediaURL
 		dst.ThumbURL = src.ThumbURL
+		dst.TileURL = src.TileURL
 		dst.PageURL = src.PageURL
 		dst.Width = src.Width
 		dst.Height = src.Height

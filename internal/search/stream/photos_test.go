@@ -86,14 +86,14 @@ func TestPreparedPageCarriesCheckedOriginalsAndGridSkipsThem(t *testing.T) {
 		t.Fatalf("grid must get unchecked originals: calls=%d, %v", calls.Load(), err)
 	}
 	e.SearchAhead(typed("blue w"))
-	eventually(t, func() bool { return calls.Load() == 24 && e.photosChecked() })
+	eventually(t, func() bool { return calls.Load() == maxAheadPhotos && e.photosChecked() })
 	p, err := e.SearchPage(context.Background(), typed("blue whale"))
 	if err != nil || !p.Ahead || len(p.Results) != 24 {
 		t.Fatalf("prepared page: %d ahead=%v, %v", len(p.Results), p.Ahead, err)
 	}
-	for _, result := range p.Results {
-		if !strings.HasPrefix(result.MediaURL, "https://original.test/") {
-			t.Fatalf("prepared page still has a preview: %+v", result)
+	for i, result := range p.Results {
+		if strings.HasPrefix(result.MediaURL, "https://original.test/") != (i < maxAheadPhotos) {
+			t.Fatalf("prepared page, result %d: %+v", i, result)
 		}
 	}
 }

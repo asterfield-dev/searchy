@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -73,6 +74,8 @@ type summary struct {
 	AverageUniqueHostsAt10 float64 `json:"average_unique_hosts_at_10"`
 	AverageDiscoveryAt20   float64 `json:"average_discovery_at_20"`
 	UsableHTTPSRatio       float64 `json:"usable_https_ratio"`
+	P50Millis              int64   `json:"p50_ms"`
+	P90Millis              int64   `json:"p90_ms"`
 	P95Millis              int64   `json:"p95_ms"`
 	MedianMillis           float64 `json:"median_ms"`
 	MaxMillis              int64   `json:"max_ms"`
@@ -154,7 +157,7 @@ func main() {
 	}
 	out := report{GeneratedAt: time.Now().UTC().Format(time.RFC3339), Mode: *mode}
 	if *mode == "native" || *mode == "compare-native" {
-		out.Timing = "first page ready, 24 results maximum, retrieval cache cold per distinct case; excludes Telegram/debounce/vido/client thumbnail loading; native has no SearXNG fallback; keyword relevance is only a text heuristic"
+		out.Timing = "elapsed_ms and the percentiles are time to the first page, 24 results maximum, retrieval cache cold per distinct case; excludes Telegram/debounce/vido/client thumbnail loading; native has no SearXNG fallback; keyword relevance is only a text heuristic"
 	}
 	for _, benchmark := range cases {
 		group := groupOf(benchmark.ID)
@@ -391,10 +394,17 @@ func summarize(rows []caseReport, legacy bool) summary {
 		out.UsableHTTPSRatio = float64(usable) / float64(possible)
 	}
 	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-	out.P95Millis = durations[(len(durations)*95+99)/100-1]
+	out.P50Millis = percentile(durations, 50)
+	out.P90Millis = percentile(durations, 90)
+	out.P95Millis = percentile(durations, 95)
 	out.MedianMillis = (float64(durations[(len(durations)-1)/2]) + float64(durations[len(durations)/2])) / 2
 	out.MaxMillis = durations[len(durations)-1]
 	return out
+}
+
+// percentile is the nearest-rank percentile of a sorted, non-empty slice.
+func percentile(sorted []int64, p int) int64 {
+	return sorted[(len(sorted)*p+99)/100-1]
 }
 
 func summarizeGroups(rows []caseReport, legacy bool) map[string]summary {
@@ -475,7 +485,19 @@ func appendError(current, label string, err error) string {
 	if current != "" {
 		current += "; "
 	}
-	return current + label + ": " + err.Error()
+	return current + label + ": " + failure(err)
+}
+
+// failure describes err without the request URL, which carries the query.
+func failure(err error) string {
+	if reason := search.FailureReason(err); reason != "unknown" {
+		return reason
+	}
+	var request *url.Error
+	if errors.As(err, &request) {
+		return request.Op + ": " + request.Err.Error()
+	}
+	return err.Error()
 }
 
 func env(key, fallback string) string {

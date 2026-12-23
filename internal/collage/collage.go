@@ -14,7 +14,9 @@ import (
 	_ "image/gif" // register GIF decoder
 	"image/jpeg"
 	_ "image/png" // register PNG decoder
+	"runtime"
 	"strconv"
+	"sync"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
@@ -53,6 +55,13 @@ var (
 	bgColor   = color.RGBA{0x15, 0x16, 0x18, 0xff} // canvas
 	tileColor = color.RGBA{0x2b, 0x2c, 0x30, 0xff} // placeholder tile
 	badgeFace font.Face
+	// badgeMu guards badgeFace: a font.Face reuses its glyph buffers between
+	// calls, and Render runs concurrently for different chats.
+	badgeMu sync.Mutex
+	// decodeSlots bounds decoding across every Render in the process, not per
+	// call: a decoded cover can hold maxDecodePixels, and more decoders than cores
+	// would only raise the memory peak.
+	decodeSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 )
 
 func init() {
@@ -80,6 +89,8 @@ func Render(cells []Cell) ([]byte, error) {
 	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(bgColor), image.Point{}, draw.Src)
 
 	fullWidth := c*cellSize + (c-1)*gap
+	tiles := make([]image.Rectangle, n)
+	var covers sync.WaitGroup
 	for i, cell := range cells {
 		col, row := i%c, i/c
 		// Centre a short last row instead of left-aligning it (avoids ragged dead
@@ -91,18 +102,28 @@ func Render(cells []Cell) ([]byte, error) {
 		xOffset := (fullWidth - (rowCount*cellSize + (rowCount-1)*gap)) / 2
 		x0 := pad + xOffset + col*(cellSize+gap)
 		y0 := pad + row*(cellSize+gap)
-		rect := image.Rect(x0, y0, x0+cellSize, y0+cellSize)
+		tiles[i] = image.Rect(x0, y0, x0+cellSize, y0+cellSize)
 
-		draw.Draw(canvas, rect, image.NewUniform(tileColor), image.Point{}, draw.Src)
-		if len(cell.Data) > 0 && safeToDecode(cell.Data) {
-			if img, _, err := image.Decode(bytes.NewReader(cell.Data)); err == nil && img != nil {
-				drawCover(canvas, rect, img)
+		draw.Draw(canvas, tiles[i], image.NewUniform(tileColor), image.Point{}, draw.Src)
+		if len(cell.Data) == 0 {
+			continue
+		}
+		// Tiles never overlap, so the covers can be drawn into the shared canvas
+		// at the same time.
+		covers.Go(func() {
+			decodeSlots <- struct{}{}
+			defer func() { <-decodeSlots }()
+			if img := decodeCover(cell.Data); img != nil {
+				drawCover(canvas, tiles[i], img)
 			}
-		}
+		})
+	}
+	covers.Wait()
+	for i, cell := range cells {
 		if cell.IsVideo {
-			drawPlayBadge(canvas, rect)
+			drawPlayBadge(canvas, tiles[i])
 		}
-		drawNumberBadge(canvas, x0, y0, cell.Number)
+		drawNumberBadge(canvas, tiles[i].Min.X, tiles[i].Min.Y, cell.Number)
 	}
 
 	var buf bytes.Buffer
@@ -110,6 +131,26 @@ func Render(cells []Cell) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// decodeCover returns the decoded picture, or nil when the bytes are not one we
+// can or want to decode. The bytes come from arbitrary hosts and are decoded on
+// Render's own goroutines, where a caller could not recover from a decoder
+// panic; one bad cover costs its tile, not the process.
+func decodeCover(data []byte) (img image.Image) {
+	defer func() {
+		if recover() != nil {
+			img = nil
+		}
+	}()
+	if !safeToDecode(data) {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	return img
 }
 
 // safeToDecode reads only the image header (no pixel buffer is allocated) and
@@ -143,9 +184,64 @@ func drawCover(dst *image.RGBA, rect image.Rectangle, src image.Image) {
 		y0 := b.Min.Y + (sh-nh)/2
 		sr = image.Rect(b.Min.X, y0, b.Max.X, y0+nh)
 	}
-	// ApproxBiLinear is far cheaper than CatmullRom and visually indistinguishable
-	// when downscaling photos to a 256px tile.
+	// ApproxBiLinear blends only the four source pixels nearest to each output
+	// pixel. That is right up to a 2x reduction; past it most of the picture is
+	// skipped and fine detail turns into jagged noise, so big covers are averaged
+	// down close to the tile size first.
+	if ycc, ok := src.(*image.YCbCr); ok {
+		if small := shrink(ycc, sr, min(sr.Dx()/rect.Dx(), sr.Dy()/rect.Dy())); small != nil {
+			src, sr = small, small.Rect
+		}
+	}
 	xdraw.ApproxBiLinear.Scale(dst, rect, src, sr, xdraw.Over, nil)
+}
+
+// shrink averages n×n blocks of src within sr, keeping the chroma layout. It
+// returns nil when there is nothing to gain (n < 2) or the layout is one JPEG
+// and WebP covers practically never use; the caller then scales src directly.
+func shrink(src *image.YCbCr, sr image.Rectangle, n int) *image.YCbCr {
+	if n < 2 {
+		return nil
+	}
+	cx, cy := 1, 1 // luma pixels per chroma sample
+	switch src.SubsampleRatio {
+	case image.YCbCrSubsampleRatio444:
+	case image.YCbCrSubsampleRatio422:
+		cx = 2
+	case image.YCbCrSubsampleRatio420:
+		cx, cy = 2, 2
+	default:
+		return nil
+	}
+	// Even origin and size keep every chroma sample whole on both sides.
+	x0, y0 := sr.Min.X&^1, sr.Min.Y&^1
+	w, h := (sr.Dx()/n)&^1, (sr.Dy()/n)&^1
+	out := image.NewYCbCr(image.Rect(0, 0, w, h), src.SubsampleRatio)
+	shrinkPlane(out.Y, out.YStride, src.Y[src.YOffset(x0, y0):], src.YStride, w, h, n)
+	shrinkPlane(out.Cb, out.CStride, src.Cb[src.COffset(x0, y0):], src.CStride, w/cx, h/cy, n)
+	shrinkPlane(out.Cr, out.CStride, src.Cr[src.COffset(x0, y0):], src.CStride, w/cx, h/cy, n)
+	return out
+}
+
+// shrinkPlane fills a w×h plane with the averages of n×n blocks of src.
+func shrinkPlane(dst []byte, dstStride int, src []byte, srcStride, w, h, n int) {
+	sums := make([]int, w)
+	for y := range h {
+		clear(sums)
+		for row := range n {
+			line := src[(y*n+row)*srcStride:][:w*n]
+			for x := range sums {
+				block := line[x*n:][:n]
+				for _, v := range block {
+					sums[x] += int(v)
+				}
+			}
+		}
+		out := dst[y*dstStride:][:w]
+		for x, sum := range sums {
+			out[x] = uint8((sum + n*n/2) / (n * n))
+		}
+	}
 }
 
 // drawNumberBadge paints a small translucent box with the cell's number, white
@@ -160,6 +256,8 @@ func drawNumberBadge(dst *image.RGBA, x0, y0, num int) {
 	bx0, by0 := x0+6, y0+6
 	fillRect(dst, image.Rect(bx0, by0, bx0+bw, by0+bh), color.RGBA{0, 0, 0, 0xb4})
 	if badgeFace != nil {
+		badgeMu.Lock()
+		defer badgeMu.Unlock()
 		d := &font.Drawer{Dst: dst, Src: image.NewUniform(color.White), Face: badgeFace}
 		adv := d.MeasureString(label).Round()
 		d.Dot = fixed.P(bx0+(bw-adv)/2, by0+22)

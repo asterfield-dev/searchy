@@ -7,13 +7,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-# Stamp build metadata into the binary (branchy-style) for logs, /healthz and
-# the /about screen. Defaults to the current product version; CI overrides
-# VERSION/COMMIT/DATE from the git tag.
-ARG VERSION=1.0.0-alpha.2
+# Stamp build metadata into the binary for logs, /healthz and the /about screen.
+# The release workflow passes the git tag; an image built by hand says "dev".
+ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
-RUN CGO_ENABLED=0 go build -trimpath \
+# The mount keeps compiled packages between local builds, so a source change does
+# not recompile the standard library and every dependency.
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w \
       -X searchy/internal/buildinfo.Version=${VERSION} \
       -X searchy/internal/buildinfo.Commit=${COMMIT} \
@@ -24,7 +26,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
 # distroless/static ships CA certs (needed for HTTPS to api.telegram.org) and
 # nothing else — tiny and no shell.
 FROM gcr.io/distroless/static-debian12:nonroot
-ARG VERSION=1.0.0-alpha.2
+ARG VERSION=dev
 ARG COMMIT=none
 LABEL org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \

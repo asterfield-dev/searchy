@@ -41,6 +41,10 @@ func (f fallback) SearchPage(ctx context.Context, request search.PageRequest) (s
 	}
 	results := make([]search.MediaResult, 0, len(page.Results))
 	for _, r := range page.Results {
+		if explicitPhoto(r) {
+			// SAFE_SEARCH is not known here, so the stricter reading applies.
+			continue
+		}
 		original, thumb := r.MediaURL, r.ThumbURL
 		width, height := r.Width, r.Height
 		if r.Category == search.CatImage && providerJPEGPreview(original) {
@@ -59,6 +63,7 @@ func (f fallback) SearchPage(ctx context.Context, request search.PageRequest) (s
 		r.ID = normalized.ID
 		r.MediaURL, r.ThumbURL, r.TileURL = normalized.MediaURL, normalized.ThumbURL, normalized.TileURL
 		r.Width, r.Height = normalized.Width, normalized.Height
+		r.OriginalURL, r.OriginalWidth, r.OriginalHeight = normalized.OriginalURL, normalized.OriginalWidth, normalized.OriginalHeight
 		r.Engines = slices.Clone(r.Engines)
 		r.Positions = slices.Clone(r.Positions)
 		results = append(results, r)
