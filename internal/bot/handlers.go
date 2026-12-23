@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -55,12 +54,20 @@ type Handlers struct {
 	// wait before the next one. It is a field so a test can watch the loop
 	// recover without sleeping for whole seconds.
 	pollBackoffStep time.Duration
+	watchInterval   time.Duration // the same for watchDownload
 
-	langCache  sync.Map // userID(int64) -> language(string)
+	langCache  *lru.LRU[int64, string] // user id -> language
 	resultMeta *lru.LRU[string, resultMeta]
 	grids      *lru.LRU[string, *gridSession] // token -> DM/group grid state
 	statsCache *statsCache                    // snapshot cache for /stats panels
-	jobWatch   sync.Map                       // jobID(int64) -> struct{}
+	watches    jobWatches                     // vido jobs that show a chat action
+}
+
+// newLangCache keeps the languages of recent users. The entries expire so that
+// a language set in another bot, or missed while core was down, is picked up
+// without a restart.
+func newLangCache() *lru.LRU[int64, string] {
+	return lru.NewLRU[int64, string](8192, nil, 30*time.Minute)
 }
 
 type Options struct {
@@ -106,6 +113,8 @@ func NewHandlers(o Options) *Handlers {
 		inlineCacheTime: o.InlineCacheTime,
 		workers:         updateWorkers(o.Workers),
 		requestTimeout:  o.RequestTimeout,
+		watchInterval:   watchInterval,
+		langCache:       newLangCache(),
 		resultMeta:      lru.NewLRU[string, resultMeta](8192, nil, time.Hour),
 		// Sessions now memoize rendered page JPEGs, so cap the count to bound memory
 		// (worst case ~5 pages × ~200 KB each per live session).
@@ -490,8 +499,8 @@ func (h *Handlers) langCached(u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	return i18n.Resolve(u.LanguageCode)
 }
@@ -505,7 +514,7 @@ func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (string, bool) 
 	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if l, ok := h.core.EffectiveLanguage(c, u.ID, nil, core.ScopeUser); ok {
-		h.langCache.Store(u.ID, l)
+		h.langCache.Add(u.ID, l)
 		return l, true
 	}
 	return "", false
@@ -519,14 +528,18 @@ func (h *Handlers) langResolve(ctx context.Context, u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	if l, ok := h.coreUserLang(ctx, u); ok {
 		return l
 	}
 	l := i18n.Resolve(u.LanguageCode)
-	h.langCache.Store(u.ID, l)
+	if ctx.Err() == nil {
+		// A lookup cut short by the next keystroke says nothing about the user's
+		// choice. Remembering the hint then would hide the saved language.
+		h.langCache.Add(u.ID, l)
+	}
 	return l
 }
 
@@ -536,8 +549,8 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	if l, ok := h.coreUserLang(ctx, u); ok {
 		return l
@@ -551,7 +564,7 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 // core. source distinguishes an explicit pick (SourceManual) from auto-detection
 // (SourceAuto) — manual wins cross-bot conflicts.
 func (h *Handlers) setLanguage(userID int64, code, source string) {
-	h.langCache.Store(userID, code)
+	h.langCache.Add(userID, code)
 	if h.core == nil {
 		return
 	}
@@ -577,7 +590,7 @@ func (h *Handlers) clearLanguage(ctx context.Context, userID int64) {
 	}
 	// Forget the cached value last: dropping it before the delete has landed
 	// would let a concurrent lookup re-cache the very choice we are removing.
-	h.langCache.Delete(userID)
+	h.langCache.Remove(userID)
 }
 
 // statsView returns the stats to render plus an "updated HH:MM" label. It serves
@@ -605,7 +618,10 @@ func (h *Handlers) statsView(ctx context.Context, userID int64, global bool) (db
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	now := time.Now()
-	st := h.fetchStats(c, key, global)
+	st, ok := h.fetchStats(c, key, global)
+	if !ok {
+		return st, "" // nothing to show, and nothing worth keeping
+	}
 	h.statsCache.put(key, st, now)
 	return st, kyivFmt(now)
 }
@@ -620,18 +636,21 @@ func (h *Handlers) refreshStatsAsync(key int64, global bool) {
 		defer h.statsCache.endRefresh(key)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		h.statsCache.put(key, h.fetchStats(ctx, key, global), time.Now())
+		if st, ok := h.fetchStats(ctx, key, global); ok {
+			h.statsCache.put(key, st, time.Now())
+		}
 	}()
 }
 
-// fetchStats runs the actual DB queries (key 0 = global).
-func (h *Handlers) fetchStats(ctx context.Context, key int64, global bool) db.Stats {
+// fetchStats runs the actual DB queries (key 0 = global). ok is false when they
+// did not all finish: the zeros they leave must not replace a good snapshot.
+func (h *Handlers) fetchStats(ctx context.Context, key int64, global bool) (st db.Stats, ok bool) {
 	if global {
-		st, _ := h.store.GlobalStats(ctx)
-		return st
+		st, ok = h.store.GlobalStats(ctx)
+	} else {
+		st, ok = h.store.UserStats(ctx, key)
 	}
-	st, _ := h.store.UserStats(ctx, key)
-	return st
+	return st, ok && ctx.Err() == nil
 }
 
 // touchCore records identity + presence (+ the Telegram language hint) in the
