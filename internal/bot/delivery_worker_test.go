@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -148,7 +150,7 @@ func TestDeliveryStepsSurviveADatabaseHiccup(t *testing.T) {
 			api := telegramReplyServer(t, func(string, map[string]string) (int, string) { sent++; return tt.status, "Forbidden" })
 			defer api.Close()
 			h := &Handlers{api: newTestClient(t, api.URL), vido: postgres.bridge(t), log: discardLogger(), sharedCacheRoot: t.TempDir()}
-			h.deliverPlan(context.Background(), "worker", textDelivery())
+			h.deliverPlan(stagesOf(t, context.Background()), "worker", textDelivery())
 			if sent != 1 {
 				t.Errorf("sent %d times", sent)
 			}
@@ -159,36 +161,185 @@ func TestDeliveryStepsSurviveADatabaseHiccup(t *testing.T) {
 	}
 }
 
-func TestDeliveryCutShortByAShutdownIsRecorded(t *testing.T) {
-	quickCommits(t)
-	postgres := newFakePostgres(t, func(string) ([]string, error) { return []string{"true"}, nil })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	api := telegramTestServer(t, func(string, map[string]string) {
-		cancel()
-		time.Sleep(50 * time.Millisecond)
-	})
-	defer api.Close()
-	h := &Handlers{api: newTestClient(t, api.URL), vido: postgres.bridge(t), log: discardLogger(), sharedCacheRoot: t.TempDir()}
-	h.deliverPlan(ctx, "worker", textDelivery())
-	if postgres.count("fail_searchy_operation") != 1 {
-		t.Error("the interrupted send was not recorded")
-	}
+// journal keeps the order in which core and Telegram were told things.
+type journal struct {
+	mu     sync.Mutex
+	events []string
+}
 
-	// Once the bot is going down, nothing new is marked as being sent.
-	h.deliverPlan(ctx, "worker", textDelivery())
-	if n := postgres.count("begin_searchy_operation"); n != 1 {
-		t.Errorf("%d operations begun, want only the first", n)
+func (j *journal) add(event string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.events = append(j.events, event)
+}
+
+func (j *journal) String() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return strings.Join(j.events, " ")
+}
+
+const planJSON = `{"version":1,"job_id":5,"operations":[
+	{"operation_id":"op-1","type":"photo","source":{"kind":"telegram_file_id","value":"file"}},
+	{"operation_id":"op-2","type":"text","text":"hello"}]}`
+
+// The stop signal arrives at every point of a delivery in turn. What was started
+// has to finish or be recorded, and no operation may reach Telegram twice: core
+// hands a job out again only when none of its operations is left "sending".
+func TestStopSignalDuringADelivery(t *testing.T) {
+	quickCommits(t)
+	before := drainTimes
+	t.Cleanup(func() { drainTimes = before })
+	const never = "never"
+	for _, tt := range []struct {
+		name  string
+		at    string        // the event the signal arrives with
+		send  time.Duration // how long Telegram takes over an operation
+		begin time.Duration // the window for further operations
+		want  string
+	}{
+		{"no signal", never, 0, time.Minute, "claim begin send ack begin send ack finish claim"},
+		{"while claiming", "claim", 0, time.Minute, "claim begin send ack begin send ack finish"},
+		{"while sending", "send", 50 * time.Millisecond, time.Minute, "claim begin send ack begin send ack finish"},
+		{"with no time for the second operation", "send", 50 * time.Millisecond, time.Millisecond, "claim begin send ack handover"},
+		{"with no time for the first either", "claim", 0, 0, "claim handover"},
+		{"while a send hangs", "send", time.Minute, time.Minute, "claim begin send unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			drainTimes.begin, drainTimes.send, drainTimes.record = tt.begin, 300*time.Millisecond, 600*time.Millisecond
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			var events journal
+			arrive := func(event string) {
+				events.add(event)
+				if event == tt.at {
+					stop()
+					time.Sleep(20 * time.Millisecond) // let the signal get through first
+				}
+			}
+			claimed := false
+			postgres := newFakePostgres(t, func(sql string) ([]string, error) {
+				switch {
+				case strings.Contains(sql, "claim_searchy_delivery"):
+					if arrive("claim"); claimed {
+						stop()
+						return nil, nil
+					}
+					claimed = true
+					return []string{"5", "7", "42", "3", "10", planJSON, "{}"}, nil
+				case strings.Contains(sql, "begin_searchy_operation"):
+					arrive("begin")
+				case strings.Contains(sql, "ack_searchy_operation"):
+					arrive("ack")
+				case strings.Contains(sql, "fail_searchy_operation"):
+					event := "failed"
+					if strings.Contains(sql, "'t'") { // delivery_unknown
+						event = "unknown"
+					}
+					arrive(event)
+				case strings.Contains(sql, "finish_searchy_delivery"):
+					arrive("finish")
+				case strings.Contains(sql, "renew_searchy_delivery"):
+					if !strings.Contains(sql, "30") {
+						t.Errorf("handed over with %s", sql)
+					}
+					arrive("handover")
+				}
+				return []string{"true"}, nil
+			})
+			release := make(chan struct{})
+			api := telegramTestServer(t, func(string, map[string]string) {
+				arrive("send")
+				select {
+				case <-time.After(tt.send):
+				case <-release:
+				}
+			})
+			defer api.Close()
+			defer close(release)
+			h := &Handlers{api: newTestClient(t, api.URL), vido: postgres.bridge(t), log: discardLogger(), sharedCacheRoot: t.TempDir()}
+			start := time.Now()
+			h.RunDeliveryWorker(ctx)
+			if got := events.String(); got != tt.want {
+				t.Errorf("events:\n got %s\nwant %s", got, tt.want)
+			}
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("the worker took %v to stop", took)
+			}
+		})
 	}
 }
 
+// Whatever hangs, the workers have to be gone before cmd/bot closes the pools.
+func TestDrainEndsBeforeThePoolsClose(t *testing.T) {
+	const cmdWaits = 20 * time.Second // drainTimeout in cmd/bot/main.go
+	if drainTimes.begin >= drainTimes.send || drainTimes.send >= drainTimes.record || drainTimes.record >= cmdWaits {
+		t.Fatalf("stages = %+v, all to fit in %v", drainTimes, cmdWaits)
+	}
+
+	quickCommits(t)
+	before := drainTimes
+	t.Cleanup(func() { drainTimes = before })
+	drainTimes.begin, drainTimes.send, drainTimes.record = 50*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	postgres := newFakePostgres(t, func(sql string) ([]string, error) {
+		if strings.Contains(sql, "begin_searchy_operation") {
+			return []string{"true"}, nil
+		}
+		return nil, errHang // core stops answering before the outcome is in
+	})
+	api := telegramTestServer(t, func(string, map[string]string) { stop() })
+	defer api.Close()
+	h := &Handlers{api: newTestClient(t, api.URL), vido: postgres.bridge(t), log: discardLogger(), sharedCacheRoot: t.TempDir()}
+	start := time.Now()
+	h.deliverPlan(stagesOf(t, ctx), "worker", textDelivery())
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("the delivery held on for %v", took)
+	}
+}
+
+func TestNotificationSurvivesTheStopSignal(t *testing.T) {
+	quickCommits(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	claim := once([]string{"5", "7", "42", "3", "10", "failed", "error.other", "en", strings.Repeat("r", 32)})
+	postgres := newFakePostgres(t, func(sql string) ([]string, error) {
+		if strings.Contains(sql, "claim_searchy_notification") {
+			return claim(), nil
+		}
+		return []string{"true"}, nil
+	})
+	api := telegramTestServer(t, func(string, map[string]string) {
+		stop()
+		time.Sleep(50 * time.Millisecond)
+	})
+	defer api.Close()
+	h := &Handlers{api: newTestClient(t, api.URL), vido: postgres.bridge(t), log: discardLogger()}
+	h.RunNotificationWorker(ctx)
+	if claims, acks := postgres.count("claim_searchy_notification"), postgres.count("ack_searchy_notification"); claims != 1 || acks != 1 {
+		t.Errorf("%d claims and %d acknowledgements, want one of each", claims, acks)
+	}
+}
+
+func stagesOf(t *testing.T, ctx context.Context) drain {
+	t.Helper()
+	stages, release := newDrain(ctx)
+	t.Cleanup(release)
+	return stages
+}
+
+// The rejection is written even when the bot has just been told to stop, or the
+// job would come back in fifteen minutes to be rejected again.
 func TestInvalidPlanIsRejectedUnsent(t *testing.T) {
 	postgres := newFakePostgres(t, func(string) ([]string, error) { return []string{"true"}, nil })
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
 	h, calls := newGridHandlers(t)
 	h.vido, h.sharedCacheRoot = postgres.bridge(t), t.TempDir()
 	delivery := textDelivery()
 	delivery.Plan.Version = 99
-	h.deliverPlan(context.Background(), "worker", delivery)
+	h.deliverPlan(stagesOf(t, ctx), "worker", delivery)
 	expectNoCall(t, calls)
 	if postgres.count("reject_searchy_delivery") != 1 {
 		t.Error("the plan was not rejected")
@@ -206,30 +357,79 @@ func TestLeaseRenewalOutlivesAFailure(t *testing.T) {
 		return []string{"true"}, nil
 	})
 	h := &Handlers{vido: postgres.bridge(t), log: discardLogger()}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go h.renewDeliveryLease(ctx, "worker", 5, time.Millisecond)
+	stop := h.keepLease(context.Background(), "worker", 5, time.Millisecond)
 	eventually(t, "a renewal after the failed one", func() bool { return renewals.Load() >= 3 })
+	stop()
+	after := renewals.Load()
+	time.Sleep(20 * time.Millisecond)
+	if renewals.Load() != after {
+		t.Error("the lease was renewed after stop")
+	}
 }
 
-func TestAnOutageIsLoggedSparingly(t *testing.T) {
-	var failures outage
-	logged := 0
-	for range 3600 { // an hour
-		if failures.worthLogging() {
-			logged++
-		}
+// While core was down, each worker warned every second.
+func TestClaimsBackOffAndLogOnlyTheChange(t *testing.T) {
+	logs := &logBuffer{}
+	pace := claimPace{log: logs.logger(), worker: "delivery"}
+	if wait := pace.next(nil); wait != claimInterval || logs.String() != "" {
+		t.Fatalf("an idle worker waits %v and logs %q", wait, logs.String())
 	}
-	if logged != 3+60 {
-		t.Errorf("%d lines for an hour, want %d", logged, 3+60)
+	down := errors.New("connection refused")
+	var waits []time.Duration
+	for range 100 {
+		waits = append(waits, pace.next(down))
+	}
+	if want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, maxClaimInterval, maxClaimInterval}; !slices.Equal(waits[:5], want) || waits[99] != maxClaimInterval {
+		t.Errorf("waits = %v ... %v", waits[:5], waits[99])
+	}
+	if wait := pace.next(nil); wait != claimInterval {
+		t.Errorf("wait after the outage = %v", wait)
+	}
+	pace.next(nil)
+	if lines := logs.lines(t, "vido bridge does not answer"); len(lines) != 1 || lines[0]["err"] != "connection refused" {
+		t.Errorf("outage logged as %v", lines)
+	}
+	if lines := logs.lines(t, "vido bridge answers again"); len(lines) != 1 || lines[0]["failed_claims"] != 100.0 {
+		t.Errorf("recovery logged as %v", lines)
+	}
+	pace.next(down)
+	if n := len(logs.lines(t, "vido bridge does not answer")); n != 2 {
+		t.Errorf("a second outage left %d lines in all, want 2", n)
+	}
+}
+
+func TestWorkersKeepClaimingThroughAnOutage(t *testing.T) {
+	before := claimInterval
+	claimInterval = time.Millisecond
+	t.Cleanup(func() { claimInterval = before })
+	var claims atomic.Int32
+	postgres := newFakePostgres(t, func(string) ([]string, error) {
+		if claims.Add(1) <= 5 {
+			return nil, errors.New("the database system is starting up")
+		}
+		return nil, nil
+	})
+	logs := &logBuffer{}
+	h := &Handlers{vido: postgres.bridge(t), log: logs.logger()}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); h.RunNotificationWorker(ctx) }()
+	eventually(t, "core to be back", func() bool { return len(logs.lines(t, "vido bridge answers again")) == 1 })
+	cancel()
+	<-done
+	if n := len(logs.lines(t, "vido bridge does not answer")); n != 1 {
+		t.Errorf("one outage logged %d times", n)
 	}
 }
 
 func TestWorkersStopWithoutAWord(t *testing.T) {
-	postgres := newFakePostgres(t, func(string) ([]string, error) { return nil, errHang })
+	ctx, cancel := context.WithCancel(context.Background())
+	postgres := newFakePostgres(t, func(string) ([]string, error) {
+		<-ctx.Done() // the signal comes while core is working on the claim
+		return nil, errors.New("terminating connection due to administrator command")
+	})
 	logs := &logBuffer{}
 	h := &Handlers{vido: postgres.bridge(t), log: logs.logger()}
-	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
 	for _, run := range []func(context.Context){h.RunDeliveryWorker, h.RunNotificationWorker} {
 		go func() { run(ctx); done <- struct{}{} }()

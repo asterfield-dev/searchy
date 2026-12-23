@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -192,6 +193,53 @@ func TestInlineVidoFailuresShareOneWarning(t *testing.T) {
 
 // Typing on while the links are being made, or while the answer is on its way,
 // is normal: the handler has to go at once and leave nothing in the log.
+// One commit for a page instead of one for each video. The tokens come back in
+// the order of the intents, and a link on the wrong card would download another
+// video.
+func TestInlineLinksAreMintedTogether(t *testing.T) {
+	const create = "create_download_intent"
+	for _, refused := range []int{-1, 3} {
+		var logs logBuffer
+		db := newFakePostgres(t, func(sql string) ([]string, error) {
+			if strings.Contains(sql, fmt.Sprintf("'https://video.example.com/%d'", refused)) {
+				return nil, errors.New("intent refused")
+			}
+			return []string{"1"}, nil
+		})
+		h, calls := newSearchTestHandlers(t, Options{
+			Logger: logs.logger(), Vido: db.bridge(t), VidoBotUsername: "vidobot",
+			Backend: backendFunc(func(context.Context, search.PageRequest) (search.Page, error) {
+				image := search.MediaResult{ID: "image", Category: search.CatImage, MediaURL: "https://media.example.com/a.jpg", ThumbURL: "https://media.example.com/a.jpg"}
+				return search.Page{Results: append([]search.MediaResult{image}, videoResults(12)...)}, nil
+			}),
+		})
+		h.onInline(context.Background(), 1, &tg.InlineQuery{ID: "1", Query: "cats", From: tg.User{ID: 42}})
+		answer := receiveTelegramCall(t, calls, "answerInlineQuery")
+		if refused < 0 && db.roundTrips(create) != 1 {
+			t.Errorf("12 links took %d round trips", db.roundTrips(create))
+		}
+		for i, card := range inlineResults(t, answer)[1:] {
+			encoded, _ := json.Marshal(card["reply_markup"])
+			_, rest, found := strings.Cut(string(encoded), "?start=ia_")
+			if found != (i != refused) {
+				t.Errorf("refused %d: card %d has a link: %v", refused, i, found)
+			}
+			if !found {
+				continue
+			}
+			token, _, _ := strings.Cut(rest, `"`)
+			minted := db.find(fmt.Sprintf("%x", sha256.Sum256([]byte(token))))
+			if !strings.Contains(minted, fmt.Sprintf("'https://video.example.com/%d'", i)) {
+				t.Errorf("card %d got the link of another video: %s", i, minted)
+			}
+		}
+		warnings := logs.lines(t, "vido inline links unavailable")
+		if refused < 0 && len(warnings) != 0 || refused >= 0 && (len(warnings) != 1 || warnings[0]["failed"] != 1.0 || warnings[0]["wanted"] != 12.0) {
+			t.Errorf("refused %d: warnings = %v", refused, warnings)
+		}
+	}
+}
+
 func TestAbandonedInlineHandlerLeavesQuietlyAndAtOnce(t *testing.T) {
 	for _, stage := range []string{"language", "links"} {
 		t.Run(stage, func(t *testing.T) {

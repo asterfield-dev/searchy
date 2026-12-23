@@ -43,6 +43,11 @@ const (
 	// may not notice. The rest is for the preview of a slow connection.
 	pickDeadline     = 8 * time.Second
 	originalDeadline = 4 * time.Second
+	// photoSendTimeout bounds one photo on its way to Telegram, the wait of a
+	// rate limit included. The client's own limit for a call with a file is ten
+	// minutes, meant for videos: a photo that takes that long has failed, and
+	// somebody is looking at the chat.
+	photoSendTimeout = 30 * time.Second
 	// bindTimeout bounds tying a download button to the message that carries it.
 	bindTimeout = 5 * time.Second
 )
@@ -130,7 +135,7 @@ func (h *Handlers) sendGrid(ctx context.Context, chatID int64, threadID int, tok
 	err := errNoPicture
 	if picture != nil {
 		var sent tg.Message
-		sent, err = h.api.SendPhoto(ctx, chatID, picture, tg.CaptionOptions{
+		sent, err = h.sendPhoto(ctx, chatID, picture, tg.CaptionOptions{
 			ThreadID: threadID,
 			Caption:  gridCaption(sess.lang, 0, len(sess.results)),
 			Markup:   gridKeyboard(sess.lang, tok, 0, len(sess.results)),
@@ -148,6 +153,12 @@ func (h *Handlers) sendGrid(ctx context.Context, chatID int64, threadID int, tok
 	}
 }
 
+func (h *Handlers) sendPhoto(ctx context.Context, chatID int64, photo tg.InputFile, opts tg.CaptionOptions) (tg.Message, error) {
+	ctx, cancel := context.WithTimeout(ctx, photoSendTimeout)
+	defer cancel()
+	return h.api.SendPhoto(ctx, chatID, photo, opts)
+}
+
 // editGridPage swaps another page into the existing photo message (the ◀ / Next
 // buttons). The message keeps its topic, so only the chat action needs threadID.
 func (h *Handlers) editGridPage(ctx context.Context, chatID, msgID int64, threadID int, tok string, sess *gridSession, page int) {
@@ -157,10 +168,12 @@ func (h *Handlers) editGridPage(ctx context.Context, chatID, msgID int64, thread
 		if picture == nil {
 			return
 		}
-		edited, err := h.api.EditMessageMediaMessage(ctx, chatID, msgID, tg.InputMediaPhoto{
+		editCtx, cancel := context.WithTimeout(ctx, photoSendTimeout)
+		edited, err := h.api.EditMessageMediaMessage(editCtx, chatID, msgID, tg.InputMediaPhoto{
 			Media:   picture,
 			Caption: gridCaption(sess.lang, page, len(sess.results)),
 		}, gridKeyboard(sess.lang, tok, page, len(sess.results)))
+		cancel()
 		switch {
 		case err == nil:
 			sess.pageShown(page, rendered, edited.Photo)
@@ -247,7 +260,7 @@ func (h *Handlers) sendBestPhoto(ctx context.Context, chatID int64, sources []ph
 			continue
 		}
 		var sent tg.Message
-		sent, err = h.api.SendPhoto(ctx, chatID, tg.InputFileUpload{Filename: "photo.jpg", Data: bytes.NewReader(data)}, opts)
+		sent, err = h.sendPhoto(ctx, chatID, tg.InputFileUpload{Filename: "photo.jpg", Data: bytes.NewReader(data)}, opts)
 		if err == nil || !refusedRequest(err) {
 			// After a timeout the photo may be in the chat already. Sending the
 			// next one could post it twice.

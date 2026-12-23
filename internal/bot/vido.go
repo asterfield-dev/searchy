@@ -39,56 +39,43 @@ func (h *Handlers) inlineDownloadURLs(ctx context.Context, user *tg.User, result
 	if h.vido == nil || !h.vido.Ready() || h.vidoBotUsername == "" || user == nil {
 		return nil
 	}
-	urls := make(map[string]string)
-	bridgeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	var mu sync.Mutex
-	var wanted, failed int
-	var firstErr error
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
+	var ids []string
+	var intents []vidobridge.Intent
 	for _, result := range results {
 		if result.Category != search.CatVideo || result.PageURL == "" {
 			continue
 		}
-		wanted++
-		wg.Go(func() {
-			var token string
-			var err error
-			select {
-			case sem <- struct{}{}:
-				token, err = h.vido.MintIntent(bridgeCtx, vidobridge.Intent{
-					OwnerUserID:   user.ID,
-					Kind:          "video",
-					DeliveryMode:  "vido_dm",
-					SourceURL:     result.PageURL,
-					Platform:      hostOf(result.PageURL),
-					SourceSurface: "searchy_inline",
-					Username:      user.Username,
-					FirstName:     user.FirstName,
-					LastName:      user.LastName,
-					TelegramLang:  user.LanguageCode,
-				})
-				<-sem
-			case <-bridgeCtx.Done():
-				err = bridgeCtx.Err()
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				failed++
-				if firstErr == nil {
-					firstErr = err
-				}
-				return
-			}
-			urls[result.ID] = vidobridge.DeepLink(h.vidoBotUsername, token)
+		ids = append(ids, result.ID)
+		intents = append(intents, vidobridge.Intent{
+			OwnerUserID:   user.ID,
+			Kind:          "video",
+			DeliveryMode:  "vido_dm",
+			SourceURL:     result.PageURL,
+			Platform:      hostOf(result.PageURL),
+			SourceSurface: "searchy_inline",
+			Username:      user.Username,
+			FirstName:     user.FirstName,
+			LastName:      user.LastName,
+			TelegramLang:  user.LanguageCode,
 		})
 	}
-	wg.Wait()
+	if len(intents) == 0 {
+		return nil
+	}
+	bridgeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// An error can come with tokens: core refused some of the intents. Those
+	// tokens are empty, and their cards go out without a download button.
+	tokens, err := h.vido.MintIntents(bridgeCtx, intents)
+	urls := make(map[string]string, len(tokens))
+	for i, token := range tokens {
+		if token != "" {
+			urls[ids[i]] = vidobridge.DeepLink(h.vidoBotUsername, token)
+		}
+	}
 	// One line per answer, and none when the user typed on and nobody will see it.
-	if failed > 0 && ctx.Err() == nil {
-		h.log.Warn("vido inline links unavailable", "failed", failed, "wanted", wanted, "err", firstErr)
+	if err != nil && ctx.Err() == nil {
+		h.log.Warn("vido inline links unavailable", "failed", len(intents)-len(urls), "wanted", len(intents), "err", err)
 	}
 	return urls
 }

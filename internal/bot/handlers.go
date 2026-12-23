@@ -246,9 +246,9 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		cacheTime = 1
 	}
 	answerTime := h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
-	// ms runs from the update to the finished answer. answer_ms, the call that
-	// delivers it, comes on top. What search_ms and links_ms leave of ms went to
-	// the debounce delay and the language lookup.
+	// ms runs from a worker taking the update to the finished answer. answer_ms,
+	// the call that delivers it, comes on top. What search_ms and links_ms leave
+	// of ms went to the debounce delay and the language lookup.
 	h.log.Info("inline", "continuation", continuation, "results", len(results), "dropped", len(page.Results)-len(results),
 		"degraded", page.Degraded, "ahead", page.Ahead, "ms", total.Milliseconds(), "search_ms", searchTime.Milliseconds(),
 		"links_ms", linksTime.Milliseconds(), "answer_ms", answerTime.Milliseconds())
@@ -516,18 +516,20 @@ func (h *Handlers) langCached(u *tg.User) string {
 }
 
 // coreUserLang reads the user's resolved personal language from core on a cache
-// miss, memoizing it. Returns false when core is unset/unreachable or unset.
-func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (string, bool) {
+// miss, memoizing it. ok is false when there is none or core is unset or
+// unreachable; inTime is false when the lookup ran out of time, which says
+// nothing about what core has saved.
+func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (lang string, ok, inTime bool) {
 	if h.core == nil {
-		return "", false
+		return "", false, true
 	}
 	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if l, ok := h.core.EffectiveLanguage(c, u.ID, nil, core.ScopeUser); ok {
 		h.langCache.Add(u.ID, l)
-		return l, true
+		return l, true, true
 	}
-	return "", false
+	return "", false, c.Err() == nil
 }
 
 // langResolve returns the user's language, consulting core on a cache miss (used
@@ -541,7 +543,7 @@ func (h *Handlers) langResolve(ctx context.Context, u *tg.User) string {
 	if l, ok := h.langCache.Get(u.ID); ok {
 		return l
 	}
-	if l, ok := h.coreUserLang(ctx, u); ok {
+	if l, ok, _ := h.coreUserLang(ctx, u); ok {
 		return l
 	}
 	l := i18n.Resolve(u.LanguageCode)
@@ -562,11 +564,16 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 	if l, ok := h.langCache.Get(u.ID); ok {
 		return l
 	}
-	if l, ok := h.coreUserLang(ctx, u); ok {
-		return l
+	saved, ok, inTime := h.coreUserLang(ctx, u)
+	if ok {
+		return saved
 	}
 	l := i18n.Resolve(u.LanguageCode)
-	h.setLanguage(u.ID, l, core.SourceAuto) // persist the auto-detected language
+	if inTime {
+		// Core keeps one claim per bot, so a detected language written after a
+		// lookup that timed out would erase the one the user picked.
+		h.setLanguage(u.ID, l, core.SourceAuto)
+	}
 	return l
 }
 
