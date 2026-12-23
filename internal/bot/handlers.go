@@ -19,6 +19,7 @@ import (
 
 	"searchy/internal/core"
 	"searchy/internal/db"
+	"searchy/internal/httpx"
 	"searchy/internal/i18n"
 	"searchy/internal/search"
 	vidobridge "searchy/internal/vido"
@@ -103,7 +104,7 @@ func NewHandlers(o Options) *Handlers {
 		api:             o.Telegram,
 		deb:             newDebouncer(o.DebounceDelay),
 		log:             o.Logger,
-		media:           newMediaFetcher(publicHTTPS, publicAddr),
+		media:           &mediaFetcher{client: httpx.NewPublic()},
 		store:           o.Store,
 		core:            o.Core,
 		vido:            o.Vido,
