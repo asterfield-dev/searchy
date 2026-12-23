@@ -6,62 +6,121 @@ import (
 	"time"
 )
 
-// debouncer coalesces the rapid stream of inline_query updates a single user
-// generates while typing. Each new query for a user cancels the previous one's
-// context; the handler then waits `delay` and proceeds only if no newer query
-// arrived in the meantime. This turns N searches-per-word into ~1, which is the
-// single biggest win for both latency and backend load.
+// debouncer keeps one user's stream of inline queries down to the ones that
+// still matter. A new search cancels the user's older one, and an optional delay
+// lets a burst of keystrokes settle before any work starts. The delay is zero by
+// default: Telegram's own clients already wait 400ms after the last keystroke.
 type debouncer struct {
 	mu    sync.Mutex
-	calls map[int64]inflight
-	seq   uint64
+	calls map[int64]*userCalls
 	delay time.Duration
 }
 
-// inflight tracks a user's current in-flight gate. gen disambiguates entries so
-// a finished/superseded call only removes its OWN map slot, never a newer one.
+// userCalls holds a user's requests in flight: the search for what is typed now,
+// and the page a scroll asked for.
+type userCalls struct {
+	search *inflight
+	scroll *inflight
+}
+
+// inflight is one admitted request. order is its Telegram update id: updates run
+// on parallel workers, so they can get here in a different order than they were
+// sent, and an older keystroke must not cancel a newer one.
 type inflight struct {
 	cancel context.CancelFunc
-	gen    uint64
+	order  int64
 }
 
 func newDebouncer(delay time.Duration) *debouncer {
-	return &debouncer{calls: make(map[int64]inflight), delay: delay}
+	return &debouncer{calls: make(map[int64]*userCalls), delay: delay}
 }
 
-// gate registers a new in-flight query for userID, cancelling any previous one.
-// It returns a derived context, its cancel func, and ok: ok=true once the
-// debounce window elapses without a newer query; ok=false means this query was
-// superseded and must be abandoned. The caller MUST defer the returned cancel —
-// that releases the context (detaching it from the parent) and prunes the map
-// entry, so neither grows unbounded as distinct inline users accumulate.
-func (d *debouncer) gate(parent context.Context, userID int64) (context.Context, context.CancelFunc, bool) {
+// admit cancels what a request arriving now makes obsolete and reports whether
+// the request is still wanted itself.
+//
+// A new search ends everything older. A continuation ends only an older
+// continuation: it asks for more of a list the user already sees, so the worst
+// it could do is take the results of a search the user is waiting for.
+func (c *userCalls) admit(order int64, continuation bool) bool {
+	if c.search != nil && c.search.order > order {
+		return false
+	}
+	if continuation {
+		if c.scroll != nil {
+			if c.scroll.order > order {
+				return false
+			}
+			c.scroll.cancel()
+		}
+		return true
+	}
+	if c.search != nil {
+		c.search.cancel()
+	}
+	if c.scroll != nil && c.scroll.order <= order {
+		c.scroll.cancel()
+	}
+	return true
+}
+
+// supersede cancels the user's obsolete requests as soon as a newer one is
+// received, before it has a worker of its own. With every worker busy, that is
+// what frees one.
+func (d *debouncer) supersede(userID, order int64, continuation bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if calls := d.calls[userID]; calls != nil {
+		calls.admit(order, continuation)
+	}
+}
+
+// gate admits a request and returns its context, a release func and whether to
+// go on. ok=false means a newer request has replaced this one. The caller must
+// defer release in both cases: it frees the context and the user's map entry.
+//
+// A continuation never waits for the delay: nobody types while scrolling.
+func (d *debouncer) gate(parent context.Context, userID, order int64, continuation bool) (ctx context.Context, release func(), ok bool) {
 	ctx, cancel := context.WithCancel(parent)
+	call := &inflight{cancel: cancel, order: order}
 
 	d.mu.Lock()
-	d.seq++
-	gen := d.seq
-	if prev, ok := d.calls[userID]; ok {
-		prev.cancel()
+	calls := d.calls[userID]
+	if calls == nil {
+		calls = &userCalls{}
+		d.calls[userID] = calls
 	}
-	d.calls[userID] = inflight{cancel: cancel, gen: gen}
+	admitted := calls.admit(order, continuation)
+	switch {
+	case !admitted:
+		cancel()
+	case continuation:
+		calls.scroll = call
+	default:
+		calls.search = call
+	}
 	d.mu.Unlock()
 
-	// Prune this user's entry once its context ends (superseded or handler done),
-	// unless a newer query already replaced it.
-	go func() {
-		<-ctx.Done()
+	release = func() {
+		cancel()
 		d.mu.Lock()
-		if cur, ok := d.calls[userID]; ok && cur.gen == gen {
+		defer d.mu.Unlock()
+		if calls.search == call {
+			calls.search = nil
+		}
+		if calls.scroll == call {
+			calls.scroll = nil
+		}
+		if calls.search == nil && calls.scroll == nil && d.calls[userID] == calls {
 			delete(d.calls, userID)
 		}
-		d.mu.Unlock()
-	}()
-
-	select {
-	case <-time.After(d.delay):
-		return ctx, cancel, true
-	case <-ctx.Done():
-		return ctx, cancel, false
 	}
+	if !continuation && d.delay > 0 && ctx.Err() == nil {
+		settled := time.NewTimer(d.delay)
+		defer settled.Stop()
+		select {
+		case <-settled.C:
+		case <-ctx.Done():
+		}
+	}
+	return ctx, release, ctx.Err() == nil
 }

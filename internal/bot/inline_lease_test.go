@@ -37,7 +37,7 @@ func TestInlineEmptyQueryRevokesLeaseBeforePrompt(t *testing.T) {
 					return search.Page{}, errors.New("revocation detail must not be logged")
 				}),
 			})
-			h.onInline(context.Background(), &tg.InlineQuery{
+			h.onInline(context.Background(), 0, &tg.InlineQuery{
 				ID: "empty", Query: query, Offset: "old-cursor", From: tg.User{ID: 42, LanguageCode: "ru"},
 			})
 			want := []search.PageRequest{{UserID: 42, Scope: "inline"}}
@@ -70,7 +70,7 @@ func TestInlineEmptyQueryHonorsCancellation(t *testing.T) {
 				cancel()
 				return search.Page{}, nil
 			})})
-			h.onInline(ctx, &tg.InlineQuery{ID: "canceled", Query: "V:I:", From: tg.User{ID: 42}})
+			h.onInline(ctx, 0, &tg.InlineQuery{ID: "canceled", Query: "V:I:", From: tg.User{ID: 42}})
 			wantRequests := 1
 			if cancelBefore {
 				wantRequests = 0
@@ -99,10 +99,10 @@ func TestInlineSupersededLeaseRevocationNeverAnswers(t *testing.T) {
 	})})
 	go func() {
 		defer close(finished)
-		h.onInline(context.Background(), &tg.InlineQuery{ID: "old-empty", Query: "i:", From: tg.User{ID: 42}})
+		h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "old-empty", Query: "i:", From: tg.User{ID: 42}})
 	}()
 	waitInlineLeaseEvent(t, started, "empty request did not reach the backend")
-	h.onInline(context.Background(), &tg.InlineQuery{ID: "new", Query: "cats", From: tg.User{ID: 42}})
+	h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "new", Query: "cats", From: tg.User{ID: 42}})
 	waitInlineLeaseEvent(t, finished, "obsolete lease revocation did not stop")
 	fields := receiveTelegramCall(t, calls, "answerInlineQuery")
 	if fields["inline_query_id"] != "new" {
@@ -193,7 +193,7 @@ func assertInlinePrompt(t *testing.T, fields map[string]string, id string) {
 
 func answerPartialInline(t *testing.T, h *Handlers, calls <-chan telegramCall, owner int64, query string) {
 	t.Helper()
-	h.onInline(context.Background(), &tg.InlineQuery{ID: fmt.Sprint(owner), Query: query, From: tg.User{ID: owner}})
+	h.onInline(context.Background(), 0, &tg.InlineQuery{ID: fmt.Sprint(owner), Query: query, From: tg.User{ID: owner}})
 	fields := receiveTelegramCall(t, calls, "answerInlineQuery")
 	if fields["next_offset"] == "" || fields["cache_time"] != "300" || len(inlineResults(t, fields)) != 10 {
 		t.Fatalf("first handler did not return a partial page: %+v", fields)
@@ -213,14 +213,14 @@ func TestInlineEmptyQueryCancelsCompletedHandlersLease(t *testing.T) {
 				t.Fatal("completed partial handlers did not retain their slow source leases")
 			}
 
-			h.onInline(context.Background(), &tg.InlineQuery{ID: "empty-7", Query: empty, From: tg.User{ID: 7}})
+			h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "empty-7", Query: empty, From: tg.User{ID: 7}})
 			assertInlinePrompt(t, receiveTelegramCall(t, calls, "answerInlineQuery"), "empty-7")
 			waitInlineLeaseEvent(t, first.canceled, "empty query left the completed handler's unused background lease running")
 			if other.ctx.Err() != nil {
 				t.Fatal("empty query canceled another owner's background source")
 			}
 
-			h.onInline(context.Background(), &tg.InlineQuery{ID: "empty-8", Query: empty, From: tg.User{ID: 8}})
+			h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "empty-8", Query: empty, From: tg.User{ID: 8}})
 			assertInlinePrompt(t, receiveTelegramCall(t, calls, "answerInlineQuery"), "empty-8")
 			waitInlineLeaseEvent(t, other.canceled, "second owner could not revoke its own background lease")
 			select {
@@ -244,13 +244,13 @@ func TestInlineEmptyQueryPreservesSharedOwnersLease(t *testing.T) {
 	default:
 	}
 
-	h.onInline(context.Background(), &tg.InlineQuery{ID: "empty-7", Query: "V:I:", From: tg.User{ID: 7}})
+	h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "empty-7", Query: "V:I:", From: tg.User{ID: 7}})
 	assertInlinePrompt(t, receiveTelegramCall(t, calls, "answerInlineQuery"), "empty-7")
 	if slow.ctx.Err() != nil {
 		t.Fatal("revoking one owner canceled the source still leased by another")
 	}
 
-	h.onInline(context.Background(), &tg.InlineQuery{ID: "empty-8", From: tg.User{ID: 8}})
+	h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "empty-8", From: tg.User{ID: 8}})
 	assertInlinePrompt(t, receiveTelegramCall(t, calls, "answerInlineQuery"), "empty-8")
 	waitInlineLeaseEvent(t, slow.canceled, "revoking the last owner left the shared background source running")
 }

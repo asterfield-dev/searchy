@@ -126,7 +126,7 @@ func (h *Handlers) SetBotUsername(u string) { h.botUsername = u }
 func (h *Handlers) Route(ctx context.Context, update *tg.Update) {
 	switch {
 	case update.InlineQuery != nil:
-		h.onInline(ctx, update.InlineQuery)
+		h.onInline(ctx, update.UpdateID, update.InlineQuery)
 	case update.ChosenInlineResult != nil:
 		h.onChosen(update.ChosenInlineResult)
 	case update.Callback != nil:
@@ -138,13 +138,27 @@ func (h *Handlers) Route(ctx context.Context, update *tg.Update) {
 
 // ---- inline search ----
 
-func (h *Handlers) onInline(ctx context.Context, iq *tg.InlineQuery) {
+// isContinuation reports whether an inline query asks for more of a result list
+// the user already sees. Clearing the query is a new request even if the client
+// sends an old offset with it.
+func isContinuation(iq *tg.InlineQuery) bool {
+	if iq.Offset == "" {
+		return false
+	}
+	_, q := parseQuery(iq.Query)
+	return q != ""
+}
+
+// onInline answers one inline query. order is the Telegram update id, which says
+// which of a user's queries is the newest.
+func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery) {
 	if iq.From.ID == 0 { // malformed update — From is required for debounce/analytics
 		return
 	}
 	start := time.Now()
-	dctx, dcancel, ok := h.deb.gate(ctx, iq.From.ID)
-	defer dcancel()
+	continuation := isContinuation(iq)
+	dctx, release, ok := h.deb.gate(ctx, iq.From.ID, order, continuation)
+	defer release()
 	if !ok {
 		return // superseded while typing
 	}
