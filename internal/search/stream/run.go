@@ -249,6 +249,7 @@ func (e *Engine) callFallback(s *session, j *job, query, language string, cats [
 func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, next string, results []search.MediaResult, degraded bool, err error, category search.Category) {
 	if errors.Is(err, search.ErrSourcePaused) {
 		state.done = true
+		s.paused = true
 		return
 	}
 	if err != nil {
@@ -261,6 +262,7 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 		// retained, wrapped or logged, including through an injected logger.
 		return
 	}
+	s.answered = true
 	state.seen = append(state.seen, e.cursorDigest(cursor))
 	if next == "" {
 		state.done = true
@@ -298,6 +300,7 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 		filtered = append(filtered, r)
 	}
 	e.mergeLocked(s, query, filtered)
+	e.checkPhotosLocked(s)
 }
 
 // diagnose reports a source call without the query or provider text. Routine

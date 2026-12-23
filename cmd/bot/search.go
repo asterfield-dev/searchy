@@ -30,9 +30,16 @@ func searchBackend(cfg *config.Config, client *http.Client, logger *slog.Logger)
 	if cfg.SearchBackend == "searxng" {
 		return legacy, func() {}
 	}
+	// Suggestions and guessed searches must not queue behind real requests, so
+	// the sources get a few slots more than real searches may use.
+	const guessSlots = 4
+	var suggester search.Suggester
+	if cfg.SearchAhead {
+		suggester = native.NewSuggester(native.Options{HTTP: client, MaxConcurrent: guessSlots})
+	}
 	engine := stream.New(stream.Options{
-		Sources: native.NewSources(native.Options{HTTP: client, SafeSearch: cfg.SafeSearch, MaxConcurrent: cfg.SearchMaxConcurrent}),
-		Rank:    native.Rank, Fallback: native.NewFallback(legacy),
+		Sources: native.NewSources(native.Options{HTTP: client, SafeSearch: cfg.SafeSearch, MaxConcurrent: cfg.SearchMaxConcurrent + guessSlots}),
+		Rank:    native.Rank, Fallback: native.NewFallback(legacy), Suggester: suggester,
 		FirstPageWait: cfg.NativeFirstPageWait, NativeTimeout: cfg.NativeTimeout,
 		Timeout: cfg.RequestTimeout, CacheTTL: cfg.CacheTTL, CacheSize: cfg.CacheSize,
 		// Pool for scrolling: ten pages of up to 50. The engine cuts it to ten

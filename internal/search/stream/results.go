@@ -185,6 +185,9 @@ func mergeMetadata(dst *search.MediaResult, src search.MediaResult) {
 	if dst.ThumbURL == "" {
 		dst.ThumbURL, dst.TileURL = src.ThumbURL, src.TileURL
 	}
+	if dst.OriginalURL == "" {
+		dst.OriginalURL, dst.OriginalWidth, dst.OriginalHeight = src.OriginalURL, src.OriginalWidth, src.OriginalHeight
+	}
 	if dst.MediaURL == "" || src.Width > 0 && src.Height > 0 && src.Width*src.Height > dst.Width*dst.Height {
 		dst.MediaURL, dst.Width, dst.Height = src.MediaURL, src.Width, src.Height
 	}

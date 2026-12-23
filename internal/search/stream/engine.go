@@ -39,7 +39,8 @@ type Options struct {
 	Sources       []search.Source
 	Rank          func(string, []search.MediaResult, int) []search.MediaResult
 	Fallback      search.Backend
-	Suggester     search.Suggester // completes typed queries; nil turns ahead search off
+	Suggester     search.Suggester    // completes typed queries; nil turns ahead search off
+	Photos        search.PhotoChecker // nil keeps the previews sources vouch for
 	FirstPageWait time.Duration
 	Timeout       time.Duration
 	NativeTimeout time.Duration
@@ -64,6 +65,7 @@ type Engine struct {
 	active      int
 	jobs        int
 	fallbacks   int
+	photoChecks int
 	ahead       aheadState
 	reported    map[string]string // last logged state per source
 	owners      map[[32]byte]map[*subscription]struct{}
@@ -113,9 +115,14 @@ type session struct {
 	pages     []frozenPage
 	delivered map[[32]byte]struct{}
 	count     int
+	checked   map[string]struct{} // results whose original was or is being checked
+	limit     int
+	waitAll   bool
 	budget    int
 	refs      int
 	failed    bool // a source failed in the current or last job
+	paused    bool // a source was switched off when asked
+	answered  bool // a source answered, if only to say there is nothing
 	thin      bool // a page was frozen without enough results for its categories
 	retry     bool // a fresh search must not reuse this session
 	limited   bool
@@ -402,7 +409,7 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			ready = covered || useful && !r.WaitAll
 		}
 		if ready {
-			if len(s.pool) == 0 && s.failed {
+			if len(s.pool) == 0 && (s.failed || s.paused && !s.answered) {
 				e.unlinkKeyLocked(s)
 				e.mu.Unlock()
 				return search.Page{Degraded: true}, ErrUnavailable
@@ -430,6 +437,7 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 				s.retry = true
 				e.unlinkKeyLocked(s)
 			}
+			e.checkPhotosLocked(s)
 			e.notifyLocked()
 			page := e.pageLocked(s, index, key, owner)
 			page.Ahead = warm
@@ -499,7 +507,7 @@ func (e *Engine) coveredLocked(s *session, r search.PageRequest) bool {
 
 func (e *Engine) newSessionLocked(key [32]byte, r search.PageRequest) *session {
 	now := time.Now()
-	s := &session{key: key, created: now, touched: now, states: make([]continuation, len(e.sources)), delivered: make(map[[32]byte]struct{}), leases: make(map[[32]byte]struct{}), budget: e.options.MaxResults}
+	s := &session{key: key, created: now, touched: now, states: make([]continuation, len(e.sources)), delivered: make(map[[32]byte]struct{}), leases: make(map[[32]byte]struct{}), checked: make(map[string]struct{}), limit: r.Limit, waitAll: r.WaitAll, budget: e.options.MaxResults}
 	if _, err := rand.Read(s.id[:]); err != nil {
 		panic("stream: secure random unavailable")
 	}
