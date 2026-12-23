@@ -37,8 +37,11 @@ enabled for the bot in BotFather (`/setinline`) or these updates never arrive.
   pages; the bot does not push additional cards into an already-answered inline
   picker or reorder cards already returned. Invalid/expired native cursors are
   handled explicitly; starting a fresh query starts a new search.
-- Queries are debounced per user; a superseded keystroke is cancelled before it
-  reaches the backend.
+- Telegram clients send an inline query 400ms after the last keystroke, so
+  searchy does not wait again; `DEBOUNCE_DELAY` can add a delay. A newer query
+  cancels the older one. Scrolling is never delayed.
+- Picker tiles load a light preview (`thumbnail_url`), while the picked image is
+  sent from `photo_url` in full quality.
 - An empty query returns a short prompt; a query with no results returns a single
   "nothing found" article.
 

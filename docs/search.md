@@ -61,8 +61,14 @@ can contain query text.
 
 The engine collects sources in parallel and ranks normalized, de-duplicated
 results using title coverage, source position, cross-source consensus and site
-and category diversity. It waits a short initial window rather than blocking a
-usable first page on every source.
+and category diversity.
+
+A page is sent as soon as it is full: `min(MAX_RESULTS, 24)` results, with an
+equal share for each requested category. In practice Bing fills it alone, and
+DuckDuckGo and Wikimedia join from the second page on. A page that is not full
+waits for the remaining sources, but no longer than `NATIVE_FIRST_PAGE_WAIT`
+once it has something useful to show. A DM/group grid has no later pages, so it
+always gives slower sources that window and then stops waiting if it is full.
 
 Once returned, an inline page is frozen. Late results enter the unreturned pool
 and can be ranked there, but cannot reorder or repeat cards already returned.
@@ -77,13 +83,43 @@ out others. At the default `2048`, about eight sessions scrolled to the end fit;
 a session scrolled only a few pages takes much less. DM/group search obtains at
 most `MAX_RESULTS` results in one grid.
 
+## Search while the user types
+
+Telegram clients send an inline query after every 400ms pause in typing, so a
+finished query usually follows an unfinished one. With `SEARCH_AHEAD=true` the
+engine asks Bing's suggestions how the typed text is likely to continue and
+searches the two best completions in advance. If the user finishes one of them,
+its first page is already in memory. Page and grid requests never do this, and
+neither does the SearXNG backend.
+
+- Only sources that tolerate extra traffic take part, which today means Bing.
+  DuckDuckGo starts refusing after a handful of requests, so it is asked only
+  once the user really makes the search.
+- Guesses have their own limits: four searches and four source requests at a
+  time, eight prepared results sets, one new guess every two seconds after a
+  burst of twelve. They never take a slot from a real search and are evicted
+  before any search somebody made.
+- Any trouble at such a source switches guessing off for five minutes.
+- A newer query replaces guesses still running, and clearing the query stops
+  them.
+- The typed text goes to Bing, which receives the search itself anyway. It is
+  not stored or logged. The `inline` log line has `ahead=true` when the page
+  had been prepared.
+
+In a simulation on 59 typing pauses in 20 synthetic English and Russian
+queries, the first suggestion matched the final query 24 times and one of the
+first two 32 times. How often that happens for real users shows only in the
+logs.
+
+## Concurrency and cursors
+
 With constrained concurrency, initial requests to every eligible source take
 priority over continuation requests. A useful single result can return after
 the collection window while slower sources continue filling later pages.
 
 Native `next_offset` is an opaque cursor within Telegram's 64-byte limit. It is
 bound to the user, a process-local HMAC query identity, language, categories and
-filters. Replaying it returns the same page. Invalid, mismatched or expired
+filters. Letter case and spacing are not part of the identity. Replaying it returns the same page. Invalid, mismatched or expired
 cursors must not silently open a different search. Sessions are temporary and
 expire `CACHE_TTL` after the last cursor request, on eviction or on restart. A
 fresh query never reuses a session older than `CACHE_TTL`; it starts over.
@@ -98,26 +134,30 @@ its paging, selection and vido behavior stay the same.
 
 | Setting | Default | Purpose |
 |:--|:--|:--|
-| `NATIVE_FIRST_PAGE_WAIT` | `800ms` | Initial inline collection window; enough results may return earlier |
+| `NATIVE_FIRST_PAGE_WAIT` | `800ms` | Longest wait for a page that is not full yet; a full page returns at once |
+| `SEARCH_AHEAD` | `true` | Search likely completions while the user types |
 | `NATIVE_TIMEOUT` | `3.5s` | Native source work budget |
 | `REQUEST_TIMEOUT` | `8s` | Overall search budget including any fallback |
 | `SEARCH_MAX_CONCURRENT` | `8` | Concurrent native searches and simultaneous upstream HTTP requests |
 | `CACHE_TTL` | `5m` | In-memory result lifetime; a native session lives this long after its last cursor request |
 | `CACHE_SIZE` | `2048` | Native retained-result budget including frozen pages; legacy cache entries |
 
-A first engine page around 0.5 to 1 second with healthy sources is a test target,
-not a measured production result or a guarantee of Telegram display time. Handler
-work, vido-link preparation and Telegram's own media fetch add separate costs.
+Handler work, vido-link preparation and Telegram's own media fetch add separate
+costs; the `inline` log line reports the parts searchy controls.
 
 Fallback is optional and bounded by the remaining overall deadline. It is not
 queried during healthy native search and cannot change an already-returned page.
 A source failure may still leave useful partial results. Keep partial/degraded
 status explicit; do not put failed or degraded output into the Telegram cache
-as a healthy complete response. A page sent while slow sources are still
-running is not degraded: it is complete as returned, and their results go to
-later pages. Only a failed source marks the page degraded and sets `cache_time`
-to 1. A frozen session page can still be replayed
-without claiming all sources succeeded.
+as a healthy complete response. A page is degraded, and gets `cache_time` 1,
+when a source failed and the page is short because of it: fewer results than it
+has room for, or a requested category without its share. A full page is complete
+whoever failed, and so is a page sent while slow sources are still running,
+because their results go to later pages. A degraded search is not reused; the
+next one starts over.
+
+A source that starts failing, or recovers, is logged once with a fixed reason
+such as `timeout` or `http_403`. Routine calls are logged at debug level.
 
 Result/session caches are bounded in RAM by size and time. Raw query text is
 transient input, never retained in native sessions, analytics or logs; a

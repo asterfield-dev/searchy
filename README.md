@@ -141,7 +141,7 @@ searches other indexes; it does not crawl the web.
 
 ```text
 Telegram -> bot (asterfield-dev/tg, long polling)
-             -> debounce / cancel stale -> search.Backend
+             -> cancel stale queries -> search.Backend
                                             |
                  native (default) <----------+
                     | -> Bing + DuckDuckGo + Wikimedia
@@ -160,8 +160,12 @@ SEARCH_BACKEND=searxng -> existing aggregator -> private SearXNG JSON API
   separately. A late source result goes to the
   next page, never into one Telegram already displayed. Pagination cursors are
   opaque and fit Telegram's 64-byte limit.
-- **Time budgets.** The first page is collected for up to `800ms`, sources get
-  `3.5s`, and the whole request, fallback included, gets `8s`.
+- **Time budgets.** The first page is sent as soon as it is full and otherwise
+  within `800ms`. Sources get `3.5s`, and the whole request, fallback included,
+  gets `8s`.
+- **Search while typing.** The two likeliest completions of what you type are
+  searched in advance, so a finished query is often ready in memory. The typed
+  text goes to Bing suggestions for that; `SEARCH_AHEAD=false` turns it off.
 - **Fallback.** With `SEARCH_FALLBACK=searxng`, private SearXNG fills in weak
   or empty native results within the same deadline. `SEARCH_BACKEND=searxng`
   switches back to the old aggregator, which keeps its pinned engine sets and
@@ -170,8 +174,8 @@ SEARCH_BACKEND=searxng -> existing aggregator -> private SearXNG JSON API
   URL must be public HTTPS, and photos and video covers must be JPEG. Unsupported
   formats are filtered out or replaced with the provider's preview.
   `IMAGE_PROXY` stays `false` while SearXNG is private.
-- **Partial results.** If a source fails, the others still answer. Such a page
-  is served but not cached as a complete result.
+- **Partial results.** If a source fails, the others still answer. A page left
+  short by a failure is served but not cached as a complete result.
 
 **Video downloads go through vido.** For a selected video, searchy writes an
 owner-bound intent to the shared core database. vido applies the user's
@@ -199,7 +203,7 @@ off. Compose also needs `SEARXNG_SECRET`.
 | `LANGUAGE` | no | empty | Search language override for both backends; empty uses the user's language |
 | `SAFE_SEARCH` | no | `0` | `0` off / `1` moderate / `2` strict, for both backends |
 | `MAX_RESULTS` | no | `50` | Inline answer cap (Telegram hard limit is 50) |
-| `DEBOUNCE_DELAY` | no | `150ms` | Inline debounce per user |
+| `DEBOUNCE_DELAY` | no | `0` | Extra delay before an inline search; Telegram clients already wait 400ms |
 | `INLINE_CACHE_TIME` | no | `60` | `answerInlineQuery` `cache_time` (seconds); keep it below `CACHE_TTL` |
 | `WORKERS` | no | `32` | Update worker pool size |
 | `HEALTH_ADDR` | no | `:8081` | Health endpoint listen address |
@@ -210,7 +214,8 @@ off. Compose also needs `SEARXNG_SECRET`.
 |:--|:--:|:--|:--|
 | `SEARCH_BACKEND` | no | `native` | `native`, or `searxng` to switch back |
 | `SEARCH_FALLBACK` | no | `searxng` | `searxng` or `none`; used only by the native backend |
-| `NATIVE_FIRST_PAGE_WAIT` | no | `800ms` | Longest wait for the first inline page |
+| `SEARCH_AHEAD` | no | `true` | Search likely completions while the user types; native backend only |
+| `NATIVE_FIRST_PAGE_WAIT` | no | `800ms` | Longest wait for a first page that is not full yet |
 | `NATIVE_TIMEOUT` | no | `3.5s` | Time budget for native sources |
 | `REQUEST_TIMEOUT` | no | `8s` | Whole search, fallback included |
 | `SEARCH_MAX_CONCURRENT` | no | `8` | Concurrent native searches and simultaneous requests to sources |
@@ -277,6 +282,9 @@ model.
   originating source/engine are recorded.
 - Native page sessions are keyed by an HMAC of the query, not the text. They
   live in RAM, expire, and are gone after a restart.
+- Searching means asking Bing, DuckDuckGo and Wikimedia, so they receive the
+  query, without the user's Telegram identity. With `SEARCH_AHEAD` on, Bing also
+  receives unfinished queries and their likely completions.
 - Analytics rows key on the Telegram user id with no query, title, or URL.
 - Both databases are optional; with neither configured, nothing is persisted.
 

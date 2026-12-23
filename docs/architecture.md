@@ -53,20 +53,23 @@ core connection exposes only the shared functions and bridge API granted to
 ### Inline search (the primary surface)
 
 1. A user types `@bot query` in any chat; Telegram delivers an `inline_query`.
-2. The handler debounces per user, cancelling a superseded query so only the
-   latest keystroke reaches the backend.
+2. A newer query from the same user cancels the older one. The clients already
+   wait 400ms after the last keystroke, so searchy adds no delay of its own
+   unless `DEBOUNCE_DELAY` is set, and never delays scrolling.
 3. The shared backend contract receives transient query text, categories,
    effective language, user/scope, result limit and optional cursor. Native is
    the default; `SEARCH_BACKEND=searxng` selects the legacy adapter.
 4. Native queries eligible Bing, DuckDuckGo and Wikimedia sources concurrently.
    It normalizes media, removes duplicates and ranks the available results by
    title coverage, source position, consensus and site diversity.
-5. A short collection window allows the first usable page to return without
-   waiting for every source. Weak or empty results can trigger bounded private
-   SearXNG fallback if enabled, within the same overall deadline.
+5. The first page returns as soon as it is full, without waiting for slower
+   sources; a page that is not full waits for a short window. Weak or empty
+   results can trigger bounded private SearXNG fallback if enabled, within the
+   same overall deadline. Meanwhile the likely completions of the typed query
+   are searched ahead, within limits of their own.
 6. Results are mapped to `InlineQueryResultPhoto` cards (images, and video covers
    with Open/Download buttons), capped at `min(MAX_RESULTS, 24)` per native page
-   and 50 per native session. The returned page is frozen, with
+   and ten pages per native session. The returned page is frozen, with
    an opaque native `next_offset` for later pages. A repeated cursor returns the
    same cards in the same order.
 7. Bounded late retrieval can add results to the unreturned pool. Scrolling
@@ -75,10 +78,9 @@ core connection exposes only the shared functions and bridge API granted to
 
 The default budgets are `NATIVE_FIRST_PAGE_WAIT=800ms`, `NATIVE_TIMEOUT=3.5s`,
 and `REQUEST_TIMEOUT=8s` including fallback, with `SEARCH_MAX_CONCURRENT=8`.
-The first-page engine target of roughly 0.5 to 1 second with healthy sources is
-not measured production latency and does not include Telegram's media fetch or
-all handler/vido-link work. See [Search integration](search.md) for failure,
-cache and media constraints.
+They do not include Telegram's media fetch or handler and vido-link work. See
+[Search integration](search.md) for timing, search ahead, failure, cache and
+media constraints.
 
 ### DM / group search
 

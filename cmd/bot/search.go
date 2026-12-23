@@ -51,6 +51,15 @@ type languageBackend struct {
 	language string
 }
 
+// SearchAhead has to be passed on by hand: embedding the Backend interface
+// hides what else the engine can do.
+func (b languageBackend) SearchAhead(request search.PageRequest) {
+	if ahead, ok := b.Backend.(search.AheadBackend); ok {
+		request.Language = b.language
+		ahead.SearchAhead(request)
+	}
+}
+
 func (b languageBackend) SearchPage(ctx context.Context, request search.PageRequest) (search.Page, error) {
 	request.Language = b.language
 	return b.Backend.SearchPage(ctx, request)
