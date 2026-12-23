@@ -3,7 +3,6 @@ package native
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -11,47 +10,11 @@ import (
 	"strings"
 	"unicode"
 
+	"searchy/internal/httpx"
 	"searchy/internal/search"
 )
 
-func validHTTPS(raw string) bool {
-	if len(raw) == 0 || len(raw) > 4096 || strings.ContainsAny(raw, "\\ \t\r\n") {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Host == "" || (u.Port() != "" && u.Port() != "443") {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	if strings.HasSuffix(host, ".") || !strings.Contains(host, ".") {
-		return false
-	}
-	// Providers never need literal hosts. Reject them, including IPv4-mapped IPv6,
-	// rather than let Telegram or an image downloader reach a private endpoint.
-	if _, err := netip.ParseAddr(host); err == nil {
-		return false
-	}
-	for _, suffix := range []string{".local", ".localhost", ".internal", ".lan", ".home", ".onion", ".test", ".invalid"} {
-		if strings.HasSuffix(host, suffix) {
-			return false
-		}
-	}
-	numeric := true
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if r < '0' || r > '9' {
-				numeric = false
-			}
-			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-				return false
-			}
-		}
-	}
-	return !numeric && len(host) <= 253
-}
+func validHTTPS(raw string) bool { return httpx.PublicURL(raw) }
 
 func photoURL(raw string) string {
 	if !validHTTPS(raw) {

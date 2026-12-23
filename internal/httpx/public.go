@@ -114,22 +114,20 @@ func PublicURL(raw string) bool {
 			return false
 		}
 	}
-	numeric := true
 	for label := range strings.SplitSeq(host, ".") {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for _, r := range label {
-			switch {
-			case r >= '0' && r <= '9':
-			case r >= 'a' && r <= 'z', r == '-':
-				numeric = false
-			default:
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r == '-') {
 				return false
 			}
 		}
 	}
-	return !numeric // 127.1 and similar are addresses to some resolvers
+	// Resolvers also read 127.1, 0177.0.0.1 and 0x7f.1 as IPv4. No top-level
+	// domain starts with a digit, so the last label tells them from a name.
+	last := host[strings.LastIndexByte(host, '.')+1]
+	return last < '0' || last > '9'
 }
 
 // nonPublic lists the ranges inside otherwise routable space that never belong
