@@ -96,8 +96,8 @@ neither does the SearXNG backend.
   DuckDuckGo starts refusing after a handful of requests, so it is asked only
   once the user really makes the search.
 - Guesses have their own limits: four searches and four source requests at a
-  time, eight prepared results sets, one new guess every two seconds after a
-  burst of twelve. They never take a slot from a real search and are evicted
+  time, eight prepared results sets, one new guess every second after a
+  burst of twenty. They never take a slot from a real search and are evicted
   before any search somebody made.
 - Any trouble at such a source switches guessing off for five minutes.
 - A newer query replaces guesses still running, and clearing the query stops
