@@ -10,8 +10,9 @@ import (
 func TestImageOriginalGeometryRequiresIndependentJPEGPreview(t *testing.T) {
 	const original = "https://images.example.com/original.jpg"
 	const preview = "https://tse1.mm.bing.net/th?id=OIP.preview"
-	for _, size := range []struct{ width, height int }{
-		{8000, 8000}, {5000, 100}, {0, 0}, {800, 0}, {0, 600}, {-1, 600}, {int(^uint(0) >> 1), int(^uint(0) >> 1)},
+	for _, size := range []struct{ width, height, previewWidth, previewHeight int }{
+		{8000, 8000, 474, 474}, {5000, 100, 0, 0}, {0, 0, 0, 0}, {800, 0, 0, 0}, {0, 600, 0, 0}, {-1, 600, 0, 0},
+		{int(^uint(0) >> 1), int(^uint(0) >> 1), 0, 0}, {int(^uint(0) >> 1), int(^uint(0) >> 2), 0, 0},
 	} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			for _, thumb := range []string{"", "https://thumb.example.com/preview.png", original, original + "?utm_source=preview#photo", "https://images.example.com:443/original.jpg"} {
@@ -20,7 +21,7 @@ func TestImageOriginalGeometryRequiresIndependentJPEGPreview(t *testing.T) {
 				}
 			}
 			r, ok := mediaResult(search.CatImage, "test", "fixture", original, preview, "https://example.com/photo", 0, size.width, size.height)
-			if !ok || r.MediaURL != preview || r.ThumbURL != preview || r.Width != 0 || r.Height != 0 {
+			if !ok || r.MediaURL != preview || r.ThumbURL != preview || r.Width != size.previewWidth || r.Height != size.previewHeight || r.OriginalURL != "" {
 				t.Fatalf("independent provider JPEG preview rejected: %+v ok=%v", r, ok)
 			}
 		})

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -105,7 +106,8 @@ func providerJPEGPreview(raw string) bool {
 // /th?id=OIP.x (Bing Images) and /th/id/OVP.x (Bing video covers, also used by
 // DuckDuckGo Videos).
 func bingThumbnail(u *url.URL) bool {
-	if !strings.HasSuffix(strings.ToLower(u.Hostname()), ".mm.bing.net") {
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, ".mm.bing.net") && !strings.HasSuffix(host, explicitHost) {
 		return false
 	}
 	if u.Path == "/th" || u.Path == "/th/" {
@@ -113,6 +115,27 @@ func bingThumbnail(u *url.URL) bool {
 	}
 	id, ok := strings.CutPrefix(u.Path, "/th/id/")
 	return ok && id != "" && !strings.Contains(id, "/")
+}
+
+// explicitHost serves the thumbs of pictures that Bing marks as explicit. It
+// turns up even in answers to moderate searches.
+const explicitHost = ".explicit.bing.net"
+
+func explicitPhoto(r search.MediaResult) bool {
+	for _, raw := range []string{r.ThumbURL, r.MediaURL} {
+		if u, err := url.Parse(raw); err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), explicitHost) {
+			return true
+		}
+	}
+	return false
+}
+
+// safeResults drops explicit pictures unless the operator turned filtering off.
+func safeResults(results []search.MediaResult, safe int) []search.MediaResult {
+	if safe == 0 {
+		return results
+	}
+	return slices.DeleteFunc(results, explicitPhoto)
 }
 
 // bingSignedCopy matches Bing's copy of an http original, and only when that
@@ -262,6 +285,19 @@ func photoGeometry(width, height int) bool {
 	return width > 0 && height > 0 && width <= 10000 && height <= 10000 && width+height <= 10000 && max(width, height) <= 20*min(width, height)
 }
 
+// bingPreviewSize returns the size of Bing's preview of an original: 474 pixels
+// wide, never enlarged. It matched 60 of 60 previews to the pixel, none of them
+// taller than twice its width, so taller pictures stay without a size.
+func bingPreviewSize(width, height int) (int, int) {
+	if width <= 0 || height <= 0 || width > 1<<20 || height > 2*width || width > 20*height {
+		return 0, 0
+	}
+	if width <= 474 {
+		return width, height
+	}
+	return 474, 474 * height / width
+}
+
 func mediaResult(category search.Category, engine, title, original, thumb, page string, order, width, height int) (search.MediaResult, bool) {
 	// Providers quote some addresses with raw spaces, such as the search pages
 	// of photo stocks. They are valid once encoded.
@@ -284,19 +320,28 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 	}
 	media := thumb
 	key := strings.ReplaceAll(original, " ", "%20")
-	if category == search.CatVideo {
+	var unchecked search.MediaResult // carries only the Original fields
+	switch {
+	case category == search.CatVideo:
 		key = page
-	} else if category == search.CatImage {
-		// A JPEG origin keeps full quality when its advertised dimensions fit
-		// Telegram. Unknown or extreme dimensions use the provider's JPEG preview.
-		if originalPhoto != "" {
-			media = originalPhoto
-		} else {
-			// Source dimensions describe the original, not this separate preview.
-			width, height = 0, 0
-		}
-	} else {
+	case category != search.CatImage:
 		return search.MediaResult{}, false
+	case providerJPEGPreview(thumb):
+		// Telegram downloads the photo itself when a card is picked and sends
+		// nothing if that fails. A plain GET failed for 10 of 54 JPEG originals
+		// (dead links, refusals, lost connections, WebP under a .jpg name) and
+		// for none of 60 Bing previews. The preview is sent until a PhotoChecker
+		// has seen the original.
+		previewWidth, previewHeight := bingPreviewSize(width, height)
+		if originalPhoto != "" && (previewWidth != width || previewHeight != height) {
+			unchecked.OriginalURL, unchecked.OriginalWidth, unchecked.OriginalHeight = originalPhoto, width, height
+		}
+		width, height = previewWidth, previewHeight
+	case originalPhoto != "":
+		media = originalPhoto
+	default:
+		// Source dimensions describe the original, not this separate preview.
+		width, height = 0, 0
 	}
 	if !validHTTPS(key) {
 		// An http original cannot be sent but still identifies the picture,
@@ -328,6 +373,7 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 		MediaURL: media, ThumbURL: thumb, TileURL: tileURL(thumb), PageURL: page, Author: u.Hostname(),
 		Engine: engine, Engines: []string{engine}, SourceOrder: max(order, 0),
 		Width: max(width, 0), Height: max(height, 0), Pool: search.PoolCore,
+		OriginalURL: unchecked.OriginalURL, OriginalWidth: unchecked.OriginalWidth, OriginalHeight: unchecked.OriginalHeight,
 	}, true
 }
 
