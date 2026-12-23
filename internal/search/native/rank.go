@@ -98,10 +98,12 @@ func mergePhoto(dst *search.MediaResult, src search.MediaResult) {
 }
 
 func quality(r search.MediaResult) float64 {
-	if r.Width >= 640 && r.Height >= 360 {
+	// A preview says little about the picture behind it.
+	width, height := max(r.Width, r.OriginalWidth), max(r.Height, r.OriginalHeight)
+	if width >= 640 && height >= 360 {
 		return 1
 	}
-	if r.Width >= 320 && r.Height >= 180 {
+	if width >= 320 && height >= 180 {
 		return 0.5
 	}
 	return 0

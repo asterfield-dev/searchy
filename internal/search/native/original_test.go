@@ -146,3 +146,13 @@ func TestFallbackSetsOriginalsItselfOnly(t *testing.T) {
 		t.Errorf("unvalidated original passed: %+v", r)
 	}
 }
+
+func TestRankSeesTheOriginalBehindAPreview(t *testing.T) {
+	small := search.MediaResult{ID: "small", Category: search.CatImage, Title: "blue whale", MediaURL: "https://a.example/s.jpg", ThumbURL: "https://a.example/t.jpg", PageURL: "https://a.example/s", Width: 474, Height: 300}
+	large := small
+	large.ID, large.MediaURL, large.PageURL = "large", "https://b.example/l.jpg", "https://b.example/l"
+	large.OriginalURL, large.OriginalWidth, large.OriginalHeight = "https://b.example/original.jpg", 3000, 1900
+	if got := Rank("blue whale", []search.MediaResult{small, large}, 2); len(got) != 2 || got[0].ID != "large" {
+		t.Fatalf("a full-size picture must win over an equal small one: %+v", got)
+	}
+}
