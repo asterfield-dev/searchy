@@ -11,6 +11,98 @@ See [`docs/versioning.md`](docs/versioning.md) for what the numbers mean and
 
 ## Unreleased
 
+Searching is faster. The first page goes out as soon as it is full, searchy
+starts likely queries while they are still being typed, and pictures arrive in
+full size more often. Nobody has to learn anything new.
+
+On ten public test queries typed with a pause in the middle, the old engine
+returned the first page in 605 to 699 ms. The new one had five of ten ready
+before they were asked for; the rest took 261 to 456 ms. That is the search
+alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
+
+### Breaking
+
+- **Operators.** `DEBOUNCE_DELAY` defaults to `0`. Telegram Desktop, Android and
+  iOS already wait 400 ms before they send an inline query, so the bot's own
+  150 ms only added to that. If `.env` sets `DEBOUNCE_DELAY=150ms`, remove the
+  line, or the old delay stays.
+
+### Added
+
+- **Search while the user types.** For an unfinished query searchy asks Bing's
+  suggestions how it is likely to continue and searches the two best completions
+  in advance. If the user finishes one of them, the page is already in memory.
+  Bing therefore receives unfinished queries too. `SEARCH_AHEAD=false` turns
+  this off. The `inline` log line says `ahead=true` when a page was ready.
+- `LOG_LEVEL` takes `debug`, `info`, `warn` or `error`. The default is still
+  `info`.
+- The `inline` log line separates the time spent on searching, on vido links and
+  on answering Telegram. Failed searches get a line too, with a fixed reason.
+
+### Changed
+
+- **The first page no longer waits for slow sources.** It used to wait for all of
+  them or for `NATIVE_FIRST_PAGE_WAIT`. Now it goes out once images and videos
+  both have their share; late sources fill the next pages.
+- **A failed source spoils a page only if the page is short because of it.** One
+  silent source used to mark full pages as degraded, which shortened their cache
+  time and searched them again: 185 of 267 first pages in the month before.
+- **Pictures are sent in full size when that is known to work.** About one JPEG
+  original in eight does not load, and Telegram then sends nothing. searchy opens
+  originals in the background and uses the ones Telegram would take. A first page
+  that nobody could prepare still sends Bing's 474 pixel preview. A picture picked
+  from the grid is the original whenever it can be downloaded.
+- The picker loads lighter thumbnails, about 18 KB instead of 42 for Bing.
+- Grids appear sooner: covers download as light tiles, decode in parallel and no
+  longer wait 15 seconds for a silent host. The next page is drawn while the
+  first is being looked at.
+- A source that refuses requests is paused: Bing for 30 seconds, Wikimedia for a
+  minute, DuckDuckGo for ten. If all of them are paused, the search says so
+  instead of showing "nothing found".
+- Vido links of one inline page are created in one database commit instead of one
+  per video, 7 to 12 ms instead of 71 to 84 in a local test.
+- Connections to the sources stay open for ten minutes instead of 90 seconds, so
+  a search after a pause does not start with a new handshake.
+- The bot starts without waiting for its databases and keeps trying to connect.
+  A database that came up after the bot, as after a host reboot, used to stay off
+  until the next restart.
+- On SIGTERM the bot finishes the vido delivery in progress, for up to 20
+  seconds. The compose files allow 30.
+
+### Fixed
+
+- Every Bing video page after the first failed, and paging skipped some results.
+- Fast typing could leave the picker empty: an older keystroke processed last
+  cancelled the newer search.
+- One bad URL, repeated id or caption cut inside a tag no longer makes Telegram
+  refuse the whole inline answer.
+- Videos that take longer than 30 seconds to upload were cut off and recorded as
+  `delivery_unknown`, although some of them arrived.
+- One lost database statement no longer leaves a vido job "sending" for 15
+  minutes. A notification Telegram refuses for good is no longer sent again every
+  two minutes.
+- A crafted grid button with a negative page number crashed the bot.
+- `/stats` showed zeros when the database did not answer, for ten minutes.
+- A saved language could be lost for the rest of the run when its lookup was cut
+  short by the next keystroke.
+- Two grids drawn at the same moment could mix up their number badges.
+- Panels answer in the forum topic they were opened in.
+- Images built by hand called themselves `1.0.0-alpha.2`. They now say `dev`.
+
+### Security
+
+- Pictures are downloaded only from public internet addresses, checked at the
+  moment of connecting. A search result pointing at a private address, or at a
+  name that resolves to one, could make the bot send a request inside its own
+  network.
+
+### Known Limitations
+
+- DuckDuckGo Images refuses after a handful of requests, so images still come
+  mostly from Bing.
+- How often a query is guessed right for real users is not known yet. In a
+  simulation of 59 typing pauses one of the two guesses was right 32 times.
+
 ## v1.0.1 - 2026-11-17
 
 The GitHub organization FreshLabDev is now asterfield-dev, and the bot moves

@@ -125,7 +125,7 @@ func TestRequestJoinsRunningGuess(t *testing.T) {
 			return search.SourcePage{}, ctx.Err()
 		}
 	})
-	e := newEngine(t, Options{Suggester: suggests("blue whale"), Sources: []search.Source{fast}})
+	e := newEngine(t, Options{FirstPageWait: time.Second, Suggester: suggests("blue whale"), Sources: []search.Source{fast}})
 	e.SearchAhead(typed("blue w"))
 	receive(t, started)
 	// Older than the quality window, yet the user has only just asked.

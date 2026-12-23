@@ -690,6 +690,10 @@ func TestQueryIdentityIgnoresCaseAndSpacing(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("one query searched %d times", calls.Load())
 	}
+	// Bing reads OR as an operator only in capitals.
+	if foldQuery("Cats OR dogs") == foldQuery("cats or dogs") || foldQuery("Cats OR dogs") != "cats OR dogs" {
+		t.Fatal("a search operator was folded into a word")
+	}
 }
 
 func TestFailedSourceMarksPageDegraded(t *testing.T) {

@@ -121,9 +121,9 @@ func formatOf(raw string) mediaFormat {
 }
 
 // bingCopy matches the pictures Bing serves itself, always as JPEG: thumbnails
-// on *.mm.bing.net and full-size copies on th.bing.com, as /th?id=X or /th/id/X.
+// on *.mm.bing.net or *.explicit.bing.net and full-size copies on th.bing.com, as /th?id=X or /th/id/X.
 func bingCopy(host string, u *url.URL) bool {
-	if host != "th.bing.com" && !strings.HasSuffix(host, ".mm.bing.net") {
+	if host != "th.bing.com" && !strings.HasSuffix(host, ".mm.bing.net") && !strings.HasSuffix(host, ".explicit.bing.net") {
 		return false
 	}
 	if u.Path == "/th" || u.Path == "/th/" {

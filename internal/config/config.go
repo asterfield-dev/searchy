@@ -96,7 +96,7 @@ func Load() (*Config, error) {
 		DiscoveryPercent:      envInt("DISCOVERY_PERCENT", 30),
 		DiscoveryWeakPercent:  envInt("DISCOVERY_WEAK_PERCENT", 50),
 		CacheTTL:              envDur("CACHE_TTL", 5*time.Minute),
-		CacheSize:             envInt("CACHE_SIZE", 2048),
+		CacheSize:             envInt("CACHE_SIZE", 4096),
 		Workers:               envInt("WORKERS", 32),
 		VidoBotUsername:       strings.TrimPrefix(os.Getenv("VIDO_BOT_USERNAME"), "@"),
 		VidoBridgeEnabled:     envBool("VIDO_BRIDGE_ENABLED", false),

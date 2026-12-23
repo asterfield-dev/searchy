@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"searchy/internal/config"
+	"searchy/internal/httpx"
 	"searchy/internal/search"
 	"searchy/internal/search/native"
 	"searchy/internal/search/searxng"
@@ -40,6 +41,9 @@ func searchBackend(cfg *config.Config, client *http.Client, logger *slog.Logger)
 	engine := stream.New(stream.Options{
 		Sources: native.NewSources(native.Options{HTTP: client, SafeSearch: cfg.SafeSearch, MaxConcurrent: cfg.SearchMaxConcurrent + guessSlots}),
 		Rank:    native.Rank, Fallback: native.NewFallback(legacy), Suggester: suggester,
+		// Anybody can put any address into a search result, so originals are only
+		// opened through the client that refuses private networks.
+		Photos:        native.NewPhotoChecker(httpx.NewPublic()),
 		FirstPageWait: cfg.NativeFirstPageWait, NativeTimeout: cfg.NativeTimeout,
 		Timeout: cfg.RequestTimeout, CacheTTL: cfg.CacheTTL, CacheSize: cfg.CacheSize,
 		// Pool for scrolling: ten pages of up to 50. The engine cuts it to ten

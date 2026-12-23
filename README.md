@@ -202,6 +202,7 @@ off. Compose also needs `SEARXNG_SECRET`.
 | `INLINE_CACHE_TIME` | no | `60` | `answerInlineQuery` `cache_time` (seconds); keep it below `CACHE_TTL` |
 | `WORKERS` | no | `32` | Update worker pool size |
 | `HEALTH_ADDR` | no | `:8081` | Health endpoint listen address |
+| `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn` or `error`; `debug` adds a line per source call, never the query |
 
 ### Search
 
@@ -215,7 +216,7 @@ off. Compose also needs `SEARXNG_SECRET`.
 | `REQUEST_TIMEOUT` | no | `8s` | Whole search, fallback included |
 | `SEARCH_MAX_CONCURRENT` | no | `8` | Concurrent native searches and simultaneous requests to sources |
 | `CACHE_TTL` | no | `5m` | How long a page session lives after its last scroll |
-| `CACHE_SIZE` | no | `2048` | Native: results kept in memory, shown pages included. SearXNG: cache entries |
+| `CACHE_SIZE` | no | `4096` | Native: results kept in memory, shown pages included. SearXNG: cache entries |
 
 ### SearXNG (fallback and switchback only)
 

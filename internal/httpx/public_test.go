@@ -21,7 +21,7 @@ func TestPublicURL(t *testing.T) {
 	for _, raw := range []string{
 		"", "http://example.com/a.jpg", "ftp://example.com/a.jpg", "//example.com/a.jpg", "https:example.com/a.jpg",
 		"https://127.0.0.1/a.jpg", "https://[::1]/a.jpg", "https://[::ffff:127.0.0.1]/a.jpg",
-		"https://169.254.169.254/latest", "https://2130706433/a.jpg", "https://127.1/a.jpg",
+		"https://169.254.169.254/latest", "https://2130706433/a.jpg", "https://127.1/a.jpg", "https://0x7f.1/a.jpg", "https://0177.0.0.1/a.jpg",
 		"https://user:pass@example.com/a.jpg", "https://example.com:8443/a.jpg", "https://example.com./a.jpg",
 		"https://localhost/a.jpg", "https://searxng/a.jpg", "https://media.local/a.jpg", "https://printer.internal/a.jpg",
 		"https://x.lan/a.jpg", "https://a.onion/x", "https://a.test/x", "https://a.invalid/x",

@@ -12,12 +12,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"searchy/internal/httpx"
 	"searchy/internal/search"
 )
 
@@ -418,35 +418,7 @@ func validURL(raw string) bool {
 			return false
 		}
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || (u.Port() != "" && u.Port() != "443") {
-		return false
-	}
-	return publicHostname(strings.ToLower(u.Hostname()))
-}
-
-// publicHostname accepts dotted DNS names only. These URLs are fetched by
-// Telegram and by the bot's own cover downloader, so an address or an internal
-// name in a search result must not turn into a request inside our network.
-func publicHostname(host string) bool {
-	dot := strings.LastIndexByte(host, '.')
-	if dot <= 0 || dot == len(host)-1 {
-		return false
-	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return false
-	}
-	// Resolvers also read 127.1, 0177.0.0.1 and 0x7f.1 as IPv4. No top-level
-	// domain starts with a digit, so the last label tells them from a name.
-	last := host[dot+1:]
-	if last[0] >= '0' && last[0] <= '9' {
-		return false
-	}
-	switch last {
-	case "local", "localhost", "internal", "lan", "home", "onion", "test", "invalid":
-		return false
-	}
-	return true
+	return httpx.PublicURL(raw)
 }
 
 func host(raw string) string {

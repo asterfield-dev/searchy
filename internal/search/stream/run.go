@@ -14,15 +14,19 @@ import (
 // is no queued closure or idle session containing it between Telegram requests.
 func (e *Engine) run(s *session, j *job, query, language string, cats []search.Category, limit int, waitAll bool) {
 	defer e.wg.Done()
-	defer j.cancel()
-	defer j.cancelNative()
+	defer func() {
+		e.mu.Lock()
+		cancel, cancelNative := j.cancel, j.cancelNative
+		e.mu.Unlock()
+		cancelNative()
+		cancel()
+	}()
 	e.mu.Lock()
-	window := j.start
+	window, nativeC := j.start, j.native.Done()
 	e.mu.Unlock()
 	quality := time.NewTimer(e.options.FirstPageWait)
 	defer quality.Stop()
 	qualityC := quality.C
-	nativeC := j.native.Done()
 	for {
 		e.mu.Lock()
 		if e.closed || s.evicted || s.job != j || j.ctx.Err() != nil {
@@ -35,6 +39,7 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 			window = j.start
 			quality.Reset(e.options.FirstPageWait)
 			qualityC = quality.C
+			nativeC = j.native.Done()
 		}
 		nativePending := e.startSourcesLocked(s, j, query, language)
 		windowPassed := time.Since(j.start) >= e.options.FirstPageWait
@@ -58,15 +63,18 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 			e.mu.Unlock()
 			return
 		}
-		changed := e.changed
+		changed, done := e.changed, j.ctx.Done()
 		e.mu.Unlock()
 		select {
-		case <-j.ctx.Done():
+		case <-done:
 		case <-nativeC:
 			nativeC = nil
 		case <-qualityC:
 			qualityC = nil
 			e.mu.Lock()
+			if j.cancelGuess != nil {
+				j.cancelGuess() // a hung guess is asked again on the request's terms
+			}
 			e.notifyLocked()
 			e.mu.Unlock()
 		case <-changed:
@@ -125,7 +133,7 @@ func (e *Engine) startSourcesLocked(s *session, j *job, query, language string) 
 		cursor := e.openCursor(state.cursor)
 		state.pending = true
 		state.calls++
-		go e.callSource(s, j, i, query, language, cursor, s.ahead)
+		go e.callSource(j.native, s, j, i, query, language, cursor, s.ahead)
 	}
 	return pending
 }
@@ -172,14 +180,8 @@ func (e *Engine) finishLocked(s *session, j *job) {
 	e.notifyLocked()
 }
 
-func (e *Engine) callSource(s *session, j *job, index int, query, language, cursor string, guessed bool) {
+func (e *Engine) callSource(ctx context.Context, s *session, j *job, index int, query, language, cursor string, guessed bool) {
 	start := time.Now()
-	ctx := j.native
-	if guessed {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, aheadTimeout)
-		defer cancel()
-	}
 	page, err := e.sources[index].backend.SearchSource(ctx, search.SourceRequest{Query: query, Language: language, Cursor: cursor})
 	if ctx.Err() != nil {
 		err = ctx.Err()
