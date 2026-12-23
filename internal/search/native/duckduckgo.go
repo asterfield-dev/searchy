@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"html"
 	"net/http"
 	"net/url"
@@ -43,26 +42,14 @@ type tokenEntry struct {
 type duckSource struct {
 	ddg      *duckDuckGo
 	category search.Category
-
-	mu          sync.Mutex
-	pausedUntil time.Time
+	pause    pause
 }
 
-// duckPause is how long a category stays off after DuckDuckGo answers its
-// JSON endpoint with a 202 challenge. Images get one on every request now;
-// asking again within minutes only adds a failed call to each search.
-const duckPause = 10 * time.Minute
-
-func (d *duckSource) paused() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return time.Now().Before(d.pausedUntil)
-}
-
-func (d *duckSource) pause() {
-	d.mu.Lock()
-	d.pausedUntil = time.Now().Add(duckPause)
-	d.mu.Unlock()
+func newDuckSource(ddg *duckDuckGo, category search.Category) *duckSource {
+	// DuckDuckGo refuses an address after a handful of requests, and asking
+	// again within minutes only adds a failed call to each search. How long a
+	// refusal lasts is not known; half an hour bounds a longer Retry-After.
+	return &duckSource{ddg: ddg, category: category, pause: pause{usual: 10 * time.Minute, longest: 30 * time.Minute}}
 }
 
 func (d *duckSource) Name() string              { return "DuckDuckGo " + string(d.category) }
@@ -72,6 +59,29 @@ var (
 	vqdPattern = regexp.MustCompile(`\bvqd\s*[=:]\s*['"]([0-9-]{3,192})['"]`)
 	validToken = regexp.MustCompile(`^[0-9]+(?:-[0-9]+){1,4}$`)
 )
+
+// tokenScan looks for the vqd token while its page is still arriving: the token
+// sits in the first kilobytes of a page that can be a hundred times longer.
+type tokenScan struct {
+	token string
+	seen  int
+}
+
+// tokenOverlap is longer than any vqd assignment, so a token split between two
+// reads is matched whole on the second one.
+const tokenOverlap = 512
+
+func (s *tokenScan) found(body []byte) bool {
+	fresh := body[max(0, s.seen-tokenOverlap):]
+	s.seen = len(body)
+	for _, match := range vqdPattern.FindAllSubmatch(fresh, -1) {
+		if validToken.Match(match[1]) {
+			s.token = string(match[1])
+			return true
+		}
+	}
+	return false
+}
 
 func (d *duckDuckGo) settings(l locale) (url.Values, string) {
 	safe := []string{"-2", "-1", "1"}[d.safe]
@@ -137,15 +147,11 @@ func (d *duckDuckGo) token(ctx context.Context, request search.SourceRequest, l 
 			params.Set("q", request.Query)
 			params.Set("ia", "images")
 			params.Set("iar", "images")
-			body, err := d.http.get(shared, "https://duckduckgo.com/?"+params.Encode(), l.acceptLanguage(), cookie)
-			token := ""
-			if err == nil {
-				match := vqdPattern.FindSubmatch(body)
-				if len(match) != 2 || !validToken.Match(match[1]) {
-					err = errResponse
-				} else {
-					token = string(match[1])
-				}
+			var scan tokenScan
+			_, err := d.http.read(shared, "https://duckduckgo.com/?"+params.Encode(), l.acceptLanguage(), cookie, maxBody, scan.found)
+			token := scan.token
+			if err == nil && token == "" {
+				err = errResponse
 			}
 			d.mu.Lock()
 			e.token, e.err, e.complete = token, err, true
@@ -218,7 +224,7 @@ func decodeDuckCursor(raw string) (duckCursor, error) {
 }
 
 func (d *duckSource) SearchSource(ctx context.Context, request search.SourceRequest) (search.SourcePage, error) {
-	if d.paused() {
+	if d.pause.active() {
 		return search.SourcePage{}, search.ErrSourcePaused
 	}
 	cursor, err := decodeDuckCursor(request.Cursor)
@@ -226,13 +232,13 @@ func (d *duckSource) SearchSource(ctx context.Context, request search.SourceRequ
 		return search.SourcePage{}, err
 	}
 	if utf8.RuneCountInString(request.Query) >= 500 {
-		return search.SourcePage{}, errorsQueryTooLong
+		return search.SourcePage{}, errQueryTooLong
 	}
 	l := resolveLocale(request.Language)
 	if cursor.Token == "" {
 		cursor.Token, err = d.ddg.token(ctx, request, l)
 		if err != nil {
-			return search.SourcePage{}, err
+			return search.SourcePage{}, d.refused(err)
 		}
 	}
 	params, cookie := d.ddg.settings(l)
@@ -248,12 +254,8 @@ func (d *duckSource) SearchSource(ctx context.Context, request search.SourceRequ
 		endpoint = "/v.js"
 	}
 	body, err := d.ddg.http.get(ctx, "https://duckduckgo.com"+endpoint+"?"+params.Encode(), l.acceptLanguage(), cookie)
-	if status := statusError(0); errors.As(err, &status) && status == http.StatusAccepted {
-		d.pause()
-		return search.SourcePage{}, search.ErrSourcePaused
-	}
 	if err != nil {
-		return search.SourcePage{}, err
+		return search.SourcePage{}, d.refused(err)
 	}
 	var response duckResponse
 	if json.Unmarshal(body, &response) != nil || response.Results == nil || (len(response.Error) != 0 && string(response.Error) != "null") || len(response.Results) > 1000 {
@@ -298,7 +300,11 @@ func (d *duckSource) SearchSource(ctx context.Context, request search.SourceRequ
 	return page, nil
 }
 
-var errorsQueryTooLong = errors.New("search query exceeds provider limit")
+// refused pauses the category on the two answers DuckDuckGo gives an address it
+// no longer wants to serve: a 202 challenge and a plain 403.
+func (d *duckSource) refused(err error) error {
+	return d.pause.after(err, http.StatusAccepted, http.StatusForbidden)
+}
 
 type duckResponse struct {
 	Results []json.RawMessage `json:"results"`

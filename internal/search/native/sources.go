@@ -5,10 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,13 +33,13 @@ func NewSources(o Options) []search.Source {
 	ddg := &duckDuckGo{http: h, safe: safe, entries: make(map[[32]byte]*tokenEntry)}
 	_, _ = rand.Read(ddg.salt[:])
 	sources := []search.Source{
-		&bing{http: h, safe: safe, category: search.CatImage},
-		&duckSource{ddg: ddg, category: search.CatImage},
-		&bing{http: h, safe: safe, category: search.CatVideo},
-		&duckSource{ddg: ddg, category: search.CatVideo},
+		newBing(h, safe, search.CatImage),
+		newDuckSource(ddg, search.CatImage),
+		newBing(h, safe, search.CatVideo),
+		newDuckSource(ddg, search.CatVideo),
 	}
 	if safe == 0 {
-		sources = append(sources, &wikimedia{http: h})
+		sources = append(sources, newWikimedia(h))
 	}
 	return sources
 }
@@ -50,12 +50,6 @@ const (
 	maxOffset      = 10000
 	pageSize       = 50
 	requestTimeout = 8 * time.Second
-)
-
-var (
-	errUpstream = errors.New("search upstream unavailable")
-	errResponse = errors.New("invalid search response")
-	errTooLarge = errors.New("search response too large")
 )
 
 type fetcher struct {
@@ -76,11 +70,11 @@ func newFetcher(client *http.Client, limit int) *fetcher {
 	previous := c.CheckRedirect
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 || len(via) == 0 || !allowedUpstream(req.URL) || req.URL.Hostname() != via[0].URL.Hostname() {
-			return errUpstream
+			return errRedirect
 		}
 		if previous != nil {
 			if err := previous(req, via); err != nil {
-				return errUpstream
+				return errRedirect
 			}
 		}
 		return nil
@@ -100,6 +94,12 @@ func allowedUpstream(u *url.URL) bool {
 }
 
 func (h *fetcher) get(ctx context.Context, raw, language, cookie string) ([]byte, error) {
+	return h.read(ctx, raw, language, cookie, maxBody, nil)
+}
+
+// read returns at most limit bytes. When found is set it is called with
+// everything received so far, and reading stops as soon as it reports true.
+func (h *fetcher) read(ctx context.Context, raw, language, cookie string, limit int, found func([]byte) bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -129,32 +129,40 @@ func (h *fetcher) get(ctx context.Context, raw, language, cookie string) ([]byte
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if errors.Is(err, errRedirect) {
+			return nil, errRedirect
+		}
 		return nil, errUpstream
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, statusError(resp.StatusCode)
+		return nil, statusError{code: resp.StatusCode, retryAfter: retryAfter(resp.Header, time.Now())}
 	}
-	if resp.ContentLength > maxBody {
+	if resp.ContentLength > int64(limit) {
 		return nil, errTooLarge
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if len(body) > maxBody {
-		return nil, errTooLarge
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	body := make([]byte, 0, 32<<10)
+	for {
+		body = slices.Grow(body, 8<<10)
+		n, err := resp.Body.Read(body[len(body):cap(body)])
+		body = body[:len(body)+n]
+		if len(body) > limit {
+			return nil, errTooLarge
 		}
-		return nil, errUpstream
+		if n > 0 && found != nil && found(body) {
+			return body, nil
+		}
+		if err == io.EOF {
+			return body, nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errUpstream
+		}
 	}
-	return body, nil
 }
-
-// statusError is a non-200 upstream answer. It carries only the status code.
-type statusError int
-
-func (e statusError) Error() string { return fmt.Sprintf("search upstream HTTP %d", int(e)) }
 
 func numericCursor(raw string, initial int) (int, error) {
 	if raw == "" {
@@ -209,6 +217,9 @@ func resolveLocale(raw string) locale {
 			l.country = strings.ToUpper(part)
 			l.market = l.language + "-" + l.country
 			l.duck = part + "-" + l.language
+			if part == "gb" {
+				l.duck = "uk-" + l.language // DuckDuckGo's own code for Britain
+			}
 			if l.language == "ja" {
 				l.duck = "jp-jp"
 			}

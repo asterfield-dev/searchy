@@ -8,16 +8,30 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"searchy/internal/search"
 )
 
-type wikimedia struct{ http *fetcher }
+type wikimedia struct {
+	http  *fetcher
+	pause pause
+}
+
+func newWikimedia(h *fetcher) *wikimedia {
+	// Commons search is overloaded in waves: it refused three requests and
+	// answered the fourth, seconds apart. A minute spares the next searches a
+	// failed call without giving up on the source; five bound a Retry-After.
+	return &wikimedia{http: h, pause: pause{usual: time.Minute, longest: 5 * time.Minute}}
+}
 
 func (w *wikimedia) Name() string              { return "Wikimedia" }
 func (w *wikimedia) Category() search.Category { return search.CatImage }
 
 func (w *wikimedia) SearchSource(ctx context.Context, request search.SourceRequest) (search.SourcePage, error) {
+	if w.pause.active() {
+		return search.SourcePage{}, search.ErrSourcePaused
+	}
 	offset, err := numericCursor(request.Cursor, 0)
 	if err != nil {
 		return search.SourcePage{}, err
@@ -34,11 +48,11 @@ func (w *wikimedia) SearchSource(ctx context.Context, request search.SourceReque
 	}
 	body, err := w.http.get(ctx, "https://commons.wikimedia.org/w/api.php?"+params.Encode(), l.acceptLanguage(), "")
 	if err != nil {
-		return search.SourcePage{}, err
+		return search.SourcePage{}, w.pause.after(err)
 	}
 	page, err := parseWikimedia(body, w.Name(), offset)
 	if err != nil {
-		return search.SourcePage{}, err
+		return search.SourcePage{}, w.pause.after(err)
 	}
 	// Commons indexes book OCR and descriptions as well as filenames. Require
 	// meaningful filename coverage before letting its early positions compete
@@ -62,6 +76,8 @@ type wikiPage struct {
 		Description string `json:"descriptionurl"`
 		Width       int    `json:"width"`
 		Height      int    `json:"height"`
+		ThumbWidth  int    `json:"thumbwidth"`
+		ThumbHeight int    `json:"thumbheight"`
 		Size        int64  `json:"size"`
 		MIME        string `json:"mime"`
 		ThumbMIME   string `json:"thumbmime"`
@@ -81,7 +97,11 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 			Pages map[string]wikiPage `json:"pages"`
 		} `json:"query"`
 	}
-	if json.Unmarshal(body, &response) != nil || (len(response.Error) > 0 && string(response.Error) != "null") || ((response.Query == nil || response.Query.Pages == nil) && len(response.Batch) == 0) {
+	malformed := json.Unmarshal(body, &response) != nil
+	if !malformed && wikiBusy(response.Error) {
+		return search.SourcePage{}, errThrottled
+	}
+	if malformed || (len(response.Error) > 0 && string(response.Error) != "null") || ((response.Query == nil || response.Query.Pages == nil) && len(response.Batch) == 0) {
 		return search.SourcePage{}, errResponse
 	}
 	page := search.SourcePage{Degraded: len(response.Warnings) > 0 && string(response.Warnings) != "null"}
@@ -142,7 +162,9 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 		}
 		if image.Size > 5<<20 && r.MediaURL == original {
 			r.MediaURL = r.ThumbURL
-			r.Width, r.Height = 0, 0
+		}
+		if r.MediaURL != original {
+			r.Width, r.Height = max(image.ThumbWidth, 0), max(image.ThumbHeight, 0)
 		}
 		if validHTTPS(image.URL) {
 			r.ID = resultID(search.CatImage, image.URL)
@@ -158,6 +180,22 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 		}
 	}
 	return page, nil
+}
+
+// wikiBusy recognizes the errors MediaWiki sends with HTTP 200 when it wants
+// callers to come back later.
+func wikiBusy(raw json.RawMessage) bool {
+	var failure struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &failure) != nil {
+		return false
+	}
+	switch failure.Code {
+	case "cirrussearch-too-busy-error", "ratelimited", "maxlag":
+		return true
+	}
+	return false
 }
 
 func wikiImageMIME(mime string) bool {
