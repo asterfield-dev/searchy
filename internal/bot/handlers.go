@@ -294,7 +294,7 @@ func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQue
 // enabled in @BotFather). The query comes with the update; the rest from cache.
 func (h *Handlers) onChosen(cr *tg.ChosenInlineResult) {
 	h.touchCore(&cr.From, nil) // a user sent a result → presence for this bot
-	if h.store == nil {
+	if h.store == nil || strings.HasPrefix(cr.ResultID, noticePrefix) {
 		return
 	}
 	var m resultMeta
@@ -435,7 +435,7 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 		case "start":
 			lang := h.onStart(ctx, msg.From)
 			t, kb := homePanel(lang, h.botUsername, h.vidoBotUsername, msg.From.ID, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "search":
 			// "/search <query>" runs a full grid search right here (the main way to
 			// search in groups). With no query, offer a one-tap inline-search button.
@@ -444,32 +444,32 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 				kb := &tg.InlineKeyboardMarkup{InlineKeyboard: [][]tg.InlineKeyboardButton{
 					{{Text: i18n.T(lang, "btn.search"), SwitchInlineQueryCurrentChat: strptr("")}},
 				}}
-				h.sendPanel(ctx, msg.Chat.ID, i18n.T(lang, "search.usage", "bot", h.botUsername), kb)
+				h.sendPanel(ctx, msg, i18n.T(lang, "search.usage", "bot", h.botUsername), kb)
 				return
 			}
 			source := "group"
 			if !inGroup {
 				source = "dm"
 			}
-			h.runGridSearch(ctx, msg.Chat.ID, msg.MessageThreadID, msg.From, arg, source)
+			h.runGridSearch(ctx, msg.Chat.ID, topicOf(msg), msg.From, arg, source)
 		case "help":
 			lang := h.langResolve(ctx, msg.From)
 			t, kb := infoPanel(lang, msg.From.ID, inGroup, "help.title", "help.body", "bot", h.botUsername)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "stats":
 			lang := h.langResolve(ctx, msg.From)
 			st, updated := h.statsView(ctx, msg.From.ID, false)
 			t, kb := statsPanel(lang, msg.From.ID, st, false, updated, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "about":
 			lang := h.langResolve(ctx, msg.From)
 			t, kb := aboutPanel(lang, msg.From.ID, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		default:
 			// Unknown command: nudge in private chats only (don't spam groups).
 			if !inGroup {
 				lang := h.langResolve(ctx, msg.From)
-				h.reply(ctx, msg.Chat.ID, i18n.T(lang, "cmd.unknown"))
+				h.sendPanel(ctx, msg, i18n.T(lang, "cmd.unknown"), nil)
 			}
 		}
 		return
@@ -480,24 +480,24 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 	if inGroup {
 		return
 	}
-	h.runGridSearch(ctx, msg.Chat.ID, msg.MessageThreadID, msg.From, text, "dm")
+	h.runGridSearch(ctx, msg.Chat.ID, topicOf(msg), msg.From, text, "dm")
 }
 
-func (h *Handlers) sendPanel(ctx context.Context, chatID int64, text string, kb *tg.InlineKeyboardMarkup) {
-	if _, err := h.api.SendMessage(ctx, chatID, text, kb); err != nil {
+// sendPanel answers msg where it was written, forum topic included.
+func (h *Handlers) sendPanel(ctx context.Context, msg *tg.Message, text string, kb *tg.InlineKeyboardMarkup) {
+	if _, err := h.api.SendReply(ctx, msg.Chat.ID, 0, topicOf(msg), text, kb); err != nil && ctx.Err() == nil {
 		h.log.Warn("sendMessage (panel) failed", "err", err)
 	}
 }
 
-func (h *Handlers) reply(ctx context.Context, chatID int64, text string) {
-	h.replyThread(ctx, chatID, 0, text)
-}
-
-// replyThread is reply scoped to a forum topic (threadID 0 outside topic groups).
-func (h *Handlers) replyThread(ctx context.Context, chatID int64, threadID int, text string) {
-	if _, err := h.api.SendReply(ctx, chatID, 0, threadID, text, nil); err != nil {
-		h.log.Warn("sendMessage failed", "err", err)
+// topicOf returns the forum topic a message is in, or 0. Telegram also puts a
+// thread id on a reply chain in an ordinary supergroup, and refuses anything
+// addressed to that.
+func topicOf(msg *tg.Message) int {
+	if !msg.IsTopicMessage {
+		return 0
 	}
+	return msg.MessageThreadID
 }
 
 // ---- language + analytics helpers ----
@@ -777,7 +777,7 @@ func encodeOffset(page int) string { return strconv.Itoa(page) }
 func emptyResult(lang, q string) []tg.InlineQueryResult {
 	return []tg.InlineQueryResult{
 		tg.InlineQueryResultArticle{
-			ID:                  "empty",
+			ID:                  noticePrefix + "empty",
 			Title:               i18n.T(lang, "search.empty_title", "query", q),
 			Description:         i18n.T(lang, "help.hint"),
 			InputMessageContent: tg.InputTextMessageContent{MessageText: i18n.T(lang, "help.hint")},

@@ -186,7 +186,7 @@ func assertInlinePrompt(t *testing.T, fields map[string]string, id string) {
 	t.Helper()
 	results := inlineResults(t, fields)
 	if fields["inline_query_id"] != id || fields["next_offset"] != "" || fields["cache_time"] != "5" ||
-		fields["is_personal"] != "true" || len(results) != 1 || results[0]["id"] != "prompt" {
+		fields["is_personal"] != "true" || len(results) != 1 || results[0]["id"] != noticePrefix+"prompt" {
 		t.Fatalf("empty query did not return the prompt: %+v", fields)
 	}
 }

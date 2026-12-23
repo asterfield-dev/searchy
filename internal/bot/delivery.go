@@ -15,6 +15,17 @@ import (
 	vidobridge "searchy/internal/vido"
 )
 
+// outage counts failures in a row of something polled every second, so that a
+// database that is down for an hour does not fill the log.
+type outage int
+
+// worthLogging counts one more failure: the first three are logged, then one a
+// minute.
+func (o *outage) worthLogging() bool {
+	*o++
+	return *o <= 3 || *o%60 == 0
+}
+
 // RunDeliveryWorker claims transport-neutral plans from core and executes only
 // the whitelisted Telegram operations validated by searchy.
 func (h *Handlers) RunDeliveryWorker(ctx context.Context) {
@@ -28,10 +39,19 @@ func (h *Handlers) RunDeliveryWorker(ctx context.Context) {
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var failures outage
 	for {
 		delivery, err := h.vido.ClaimDelivery(ctx, workerID, 900)
+		if ctx.Err() != nil && delivery == nil {
+			return
+		}
+		if err == nil || delivery != nil {
+			failures = 0
+		}
 		if err != nil {
-			h.log.Warn("claim vido delivery failed", "err", err)
+			if failures.worthLogging() {
+				h.log.Warn("claim vido delivery failed", "consecutive_failures", int(failures), "err", err)
+			}
 			if delivery != nil {
 				rejectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				if rejectErr := h.vido.RejectDelivery(rejectCtx, workerID, delivery.JobID, "invalid_delivery_plan"); rejectErr != nil {
@@ -62,15 +82,26 @@ func (h *Handlers) RunNotificationWorker(ctx context.Context) {
 	workerID := fmt.Sprintf("%s:%d:notify", host, os.Getpid())
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var failures outage
 	for {
 		n, err := h.vido.ClaimNotification(ctx, workerID, 120)
-		if err != nil {
-			h.log.Warn("claim vido notification failed", "err", err)
-		} else if n != nil {
-			if err := h.deliverNotification(ctx, n); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			failures = 0
+		} else if failures.worthLogging() {
+			h.log.Warn("claim vido notification failed", "consecutive_failures", int(failures), "err", err)
+		}
+		if n != nil {
+			err := h.deliverNotification(ctx, n)
+			if err != nil {
 				h.log.Warn("deliver vido notification failed", "job_id", n.JobID, "status", n.Status, "err", err)
-			} else if err := h.ackNotificationWithRetry(ctx, workerID, n); err != nil {
-				h.log.Warn("ack vido notification failed", "job_id", n.JobID, "err", err)
+			}
+			if err == nil || undeliverable(err) {
+				if err := h.ackNotificationWithRetry(ctx, workerID, n); err != nil {
+					h.log.Warn("ack vido notification failed", "job_id", n.JobID, "err", err)
+				}
 			}
 			continue
 		}
@@ -102,11 +133,26 @@ func (h *Handlers) ackNotificationWithRetry(ctx context.Context, workerID string
 	return last
 }
 
+var errNoRetryContext = errors.New("delivery_unknown notification is missing retry context")
+
+// undeliverable reports that a notification can never arrive: Telegram refused
+// it for this chat, or the message its button belongs on is gone. The bridge
+// hands out an unacknowledged notification again every two minutes for good, so
+// such a one is acknowledged. A refused token (401, 404) says nothing about the
+// notification.
+func undeliverable(err error) bool {
+	var apiErr *tg.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.HTTPStatus() == http.StatusBadRequest || apiErr.HTTPStatus() == http.StatusForbidden
+	}
+	return errors.Is(err, errNoRetryContext)
+}
+
 func (h *Handlers) deliverNotification(ctx context.Context, n *vidobridge.Notification) error {
 	lang := i18n.Resolve(n.Language)
 	if n.Status == "delivery_unknown" {
 		if n.OriginMessageID == 0 || n.RetryToken == "" {
-			return errors.New("delivery_unknown notification is missing retry context")
+			return errNoRetryContext
 		}
 		return h.api.EditMessageReplyMarkup(ctx, n.TargetChatID, int64(n.OriginMessageID),
 			&tg.InlineKeyboardMarkup{InlineKeyboard: [][]tg.InlineKeyboardButton{{{
@@ -128,7 +174,7 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 	}
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	defer stopHeartbeat()
-	go h.renewDeliveryLease(heartbeatCtx, workerID, delivery.JobID)
+	go h.renewDeliveryLease(heartbeatCtx, workerID, delivery.JobID, leaseRenewal)
 
 	delivered := make(map[string]struct{}, len(delivery.DeliveredOps))
 	for _, id := range delivery.DeliveredOps {
@@ -139,7 +185,12 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 		if _, ok := delivered[op.OperationID]; ok {
 			continue
 		}
-		if err := h.vido.BeginOperation(ctx, workerID, delivery.JobID, op); err != nil {
+		if ctx.Err() != nil {
+			return // nothing was sent: the job is claimed again once the lease ends
+		}
+		if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+			return h.vido.BeginOperation(ctx, workerID, delivery.JobID, op)
+		}); err != nil {
 			h.log.Warn("begin vido Telegram operation failed", "job_id", delivery.JobID, "operation", op.OperationID, "err", err)
 			return
 		}
@@ -149,13 +200,11 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 				for _, source := range sources {
 					_ = h.vido.InvalidateFileRef(ctx, source)
 				}
-				_ = h.vido.FailOperation(ctx, workerID, delivery.JobID, op, "invalid_file_id", false)
+				h.failOperation(ctx, workerID, delivery.JobID, op, "invalid_file_id", false)
 				return
 			}
 			unknown := !telegramDefiniteFailure(err)
-			if failErr := h.vido.FailOperation(ctx, workerID, delivery.JobID, op, deliveryErrorReason(err), unknown); failErr != nil {
-				h.log.Warn("record vido delivery failure failed", "job_id", delivery.JobID, "err", failErr)
-			}
+			h.failOperation(ctx, workerID, delivery.JobID, op, deliveryErrorReason(err), unknown)
 			h.log.Warn("vido Telegram operation failed", "job_id", delivery.JobID, "operation", op.OperationID, "unknown", unknown, "err", err)
 			return
 		}
@@ -174,19 +223,19 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 			return
 		}
 	}
-	if err := retryBridgeCommit(
-		ctx,
-		[]time.Duration{time.Second, 2 * time.Second},
-		func(finishCtx context.Context) error {
-			return h.vido.FinishDelivery(finishCtx, workerID, delivery.JobID)
-		},
-	); err != nil {
+	if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+		return h.vido.FinishDelivery(ctx, workerID, delivery.JobID)
+	}); err != nil {
 		h.log.Warn("finish vido delivery failed", "job_id", delivery.JobID, "err", err)
 	}
 }
 
-func (h *Handlers) renewDeliveryLease(ctx context.Context, workerID string, jobID int64) {
-	ticker := time.NewTicker(time.Minute)
+// leaseRenewal is well under the fifteen minutes a lease lasts, so several
+// renewals can fail before it runs out.
+const leaseRenewal = time.Minute
+
+func (h *Handlers) renewDeliveryLease(ctx context.Context, workerID string, jobID int64, every time.Duration) {
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
@@ -197,24 +246,32 @@ func (h *Handlers) renewDeliveryLease(ctx context.Context, workerID string, jobI
 			err := h.vido.RenewDelivery(renewCtx, workerID, jobID, 900)
 			cancel()
 			if err != nil {
+				// Keep going: an upload can outlast a restart of the database.
 				h.log.Warn("renew vido delivery lease failed", "job_id", jobID, "err", err)
-				return
 			}
 		}
 	}
 }
 
 func (h *Handlers) ackOperationWithRetry(ctx context.Context, workerID string, jobID int64, op vidobridge.Operation, messageID int, refs []vidobridge.FileRef) error {
-	return retryBridgeCommit(
-		ctx,
-		[]time.Duration{time.Second, 2 * time.Second},
-		func(ackCtx context.Context) error {
-			return h.vido.AckOperation(
-				ackCtx, workerID, jobID, op, messageID, refs,
-			)
-		},
-	)
+	return retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+		return h.vido.AckOperation(ctx, workerID, jobID, op, messageID, refs)
+	})
 }
+
+// failOperation records that an operation did not go through. Without the record
+// the user learns of it only when the lease runs out, fifteen minutes later, so
+// it is written during a shutdown as well.
+func (h *Handlers) failOperation(ctx context.Context, workerID string, jobID int64, op vidobridge.Operation, reason string, unknown bool) {
+	if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+		return h.vido.FailOperation(ctx, workerID, jobID, op, reason, unknown)
+	}); err != nil {
+		h.log.Warn("record vido delivery failure failed", "job_id", jobID, "err", err)
+	}
+}
+
+// commitRetries are the waits between attempts to record a delivery step.
+var commitRetries = []time.Duration{time.Second, 2 * time.Second}
 
 func retryBridgeCommit(
 	ctx context.Context,

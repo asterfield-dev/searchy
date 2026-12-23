@@ -311,7 +311,7 @@ func TestGridBackendWaitsForPoolAndPaginatesLocally(t *testing.T) {
 		return search.Page{Results: results, NextOffset: "unused-stream-cursor", Degraded: true}, nil
 	})})
 	h.Route(context.Background(), &tg.Update{Message: &tg.Message{
-		Text: "/search I: cats  and  dogs", MessageThreadID: 7,
+		Text: "/search I: cats  and  dogs", MessageThreadID: 7, IsTopicMessage: true,
 		Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}, From: &tg.User{ID: 123, LanguageCode: "pl"},
 	}})
 	if got.Query != "cats  and  dogs" || !slices.Equal(got.Categories, []search.Category{search.CatImage}) ||
@@ -337,7 +337,7 @@ func TestGridBackendWaitsForPoolAndPaginatesLocally(t *testing.T) {
 	}
 	h.onGridCallback(context.Background(), &tg.CallbackQuery{
 		ID: "page", From: tg.User{ID: 456},
-		Message: &tg.Message{MessageID: 10, MessageThreadID: 7, Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}},
+		Message: &tg.Message{MessageID: 10, MessageThreadID: 7, IsTopicMessage: true, Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}},
 	}, tok, "p", 1)
 	receiveTelegramCall(t, calls, "editMessageMedia")
 	if requests != 1 {

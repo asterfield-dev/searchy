@@ -126,10 +126,13 @@ func telegramReplyServer(t *testing.T, reply func(method string, fields map[stri
 			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":%q}`, status, description)
 			return
 		}
+		const message = `{"message_id":10,"date":0,"chat":{"id":42,"type":"private"},
+			"photo":[{"file_id":"small-file"},{"file_id":"large-file"}]}`
 		switch method {
-		case "sendPhoto", "sendMessage", "editMessageMedia":
-			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":10,"date":0,"chat":{"id":42,"type":"private"},
-				"photo":[{"file_id":"small-file"},{"file_id":"large-file"}]}}`)
+		case "sendPhoto", "sendMessage", "editMessageMedia", "sendVideo", "sendAudio", "sendDocument":
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":%s}`, message)
+		case "sendMediaGroup":
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":[%s,%s]}`, message, message)
 		default:
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		}

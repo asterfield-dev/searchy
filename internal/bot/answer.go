@@ -73,11 +73,15 @@ func videoButtons(r search.MediaResult, lang string, download downloadButton) *t
 	return &tg.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
+// noticePrefix starts the ids of the bot's own messages in the picker. Sending
+// one is not a pick of a found picture or video.
+const noticePrefix = "notice."
+
 // promptResult is shown when the inline query is empty, nudging the user to type.
 func promptResult(lang, botUsername string) []tg.InlineQueryResult {
 	return []tg.InlineQueryResult{
 		tg.InlineQueryResultArticle{
-			ID:          "prompt",
+			ID:          noticePrefix + "prompt",
 			Title:       i18n.T(lang, "inline.prompt.title"),
 			Description: i18n.T(lang, "inline.prompt.desc"),
 			InputMessageContent: tg.InputTextMessageContent{
@@ -106,7 +110,7 @@ func searchErrorResult(lang string, err error) []tg.InlineQueryResult {
 	hint := i18n.T(lang, key)
 	return []tg.InlineQueryResult{
 		tg.InlineQueryResultArticle{
-			ID:                  key,
+			ID:                  noticePrefix + key,
 			Title:               i18n.T(lang, "search.error_title"),
 			Description:         hint,
 			InputMessageContent: tg.InputTextMessageContent{MessageText: hint},

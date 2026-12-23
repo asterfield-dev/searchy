@@ -100,6 +100,9 @@ func (db *fakePostgres) serve(conn net.Conn) {
 				case "true", "false":
 					fields[i].DataTypeOID = pgtype.BoolOID
 					values[i] = []byte(value[:1])
+				case "{}":
+					fields[i].DataTypeOID = pgtype.TextArrayOID
+					values[i] = []byte(value)
 				default:
 					if strings.Trim(value, "0123456789") == "" {
 						fields[i].DataTypeOID = pgtype.Int8OID

@@ -303,7 +303,7 @@ func (h *Handlers) onGridCallback(ctx context.Context, cq *tg.CallbackQuery, tok
 	}
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
-	threadID := cq.Message.MessageThreadID
+	threadID := topicOf(cq.Message)
 
 	// Close must work even after the session expired/was evicted: it needs only
 	// chatID/msgID from the callback, not the session.

@@ -135,7 +135,7 @@ func (h *Handlers) onDownloadCallback(ctx context.Context, cq *tg.CallbackQuery,
 		Token:      token,
 		ActorID:    cq.From.ID,
 		ChatID:     msg.Chat.ID,
-		ThreadID:   msg.MessageThreadID,
+		ThreadID:   topicOf(msg),
 		MessageID:  int(msg.MessageID),
 		RequestKey: kind + ":" + cq.ID,
 	})
@@ -180,20 +180,20 @@ func (h *Handlers) onDownloadCallback(ctx context.Context, cq *tg.CallbackQuery,
 		return
 	}
 	if state.Status == "failed" || state.Status == "delivery_unknown" {
+		// The reason comes from a second lookup. Without one the job has failed
+		// all the same: nothing is in progress, and there is nothing to watch.
 		stageCtx, stageCancel := context.WithTimeout(ctx, 3*time.Second)
-		current, stageErr := h.vido.JobStage(stageCtx, state.JobID)
+		current, _ := h.vido.JobStage(stageCtx, state.JobID)
 		stageCancel()
-		if stageErr == nil && current.MessageKey != "" {
-			h.answerCB(ctx, cq.ID, i18n.T(lang, searchyDownloadErrorKey(current.MessageKey)), true)
-			return
-		}
+		h.answerCB(ctx, cq.ID, i18n.T(lang, searchyDownloadErrorKey(current.MessageKey)), true)
+		return
 	}
 	text := i18n.T(lang, "download.queued")
 	if state.Status != "queued" {
 		text = i18n.T(lang, "download.in_progress")
 	}
 	h.answerCB(ctx, cq.ID, text, false)
-	h.watchDownload(ctx, state.JobID, msg.Chat.ID, msg.MessageThreadID)
+	h.watchDownload(ctx, state.JobID, msg.Chat.ID, topicOf(msg))
 }
 
 // jobWatches is the set of vido jobs whose progress shows as a chat action.
