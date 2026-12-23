@@ -110,44 +110,65 @@ func contains(values []string, value string) bool {
 	return false
 }
 
+// diversify picks greedily, so it looks at the remaining tail for every pick.
+// Sites are resolved once up front: the engine ranks pools of hundreds while it
+// holds its lock.
 func diversify(ranked []search.MediaResult, limit int) []search.MediaResult {
-	out := make([]search.MediaResult, 0, min(limit, len(ranked)))
-	hosts := make(map[string]int)
-	categories := make(map[search.Category]int)
-	hasImages, hasVideos := false, false
-	for _, r := range ranked {
-		hasImages = hasImages || r.Category == search.CatImage
-		hasVideos = hasVideos || r.Category == search.CatVideo
+	type candidate struct {
+		index, site int
+		video       int // 1 for a video, 0 for an image
+		score       float64
 	}
-	for len(ranked) > 0 && len(out) < limit {
+	rest := make([]candidate, len(ranked))
+	sites := make(map[string]int)
+	var present [2]bool
+	for i, r := range ranked {
+		name := siteOf(r.PageURL)
+		site, ok := sites[name]
+		if !ok {
+			site = len(sites)
+			sites[name] = site
+		}
+		c := candidate{index: i, site: site, score: r.RankScore}
+		if r.Category == search.CatVideo {
+			c.video = 1
+		}
+		present[c.video] = true
+		rest[i] = c
+	}
+	out := make([]search.MediaResult, 0, min(limit, len(ranked)))
+	fromSite := make([]int, len(sites))
+	var picked [2]int
+	for len(rest) > 0 && len(out) < limit {
 		pick, best := 0, -1.0
-		for i, r := range ranked {
+		for i, c := range rest {
 			// Do not displace a much more relevant result solely for diversity.
-			if r.RankScore < ranked[0].RankScore-0.20 {
+			if c.score < rest[0].score-0.20 {
 				break
 			}
-			u, _ := url.Parse(r.PageURL)
-			host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
-			score := r.RankScore - 0.09*float64(hosts[host])
-			if hasImages && hasVideos {
-				other := search.CatImage
-				if r.Category == search.CatImage {
-					other = search.CatVideo
-				}
-				score -= 0.08 * float64(max(categories[r.Category]-categories[other], 0))
+			score := c.score - 0.09*float64(fromSite[c.site])
+			if present[0] && present[1] {
+				score -= 0.08 * float64(max(picked[c.video]-picked[1-c.video], 0))
 			}
 			if score > best {
 				pick, best = i, score
 			}
 		}
-		r := ranked[pick]
-		u, _ := url.Parse(r.PageURL)
-		hosts[strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")]++
-		categories[r.Category]++
-		out = append(out, r)
-		ranked = append(ranked[:pick], ranked[pick+1:]...)
+		c := rest[pick]
+		fromSite[c.site]++
+		picked[c.video]++
+		out = append(out, ranked[c.index])
+		rest = append(rest[:pick], rest[pick+1:]...)
 	}
 	return out
+}
+
+func siteOf(page string) string {
+	u, err := url.Parse(page)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
 func coverage(query, title string) float64 {

@@ -2,6 +2,7 @@ package native
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -169,5 +170,92 @@ func TestMediaUsesProviderJPEGWithoutLocalProxy(t *testing.T) {
 func TestCoverageUsesTermsAndSupportsCJK(t *testing.T) {
 	if coverage("cat", "educational") != 0 || coverage("panda panda", "red panda") != 1 || coverage("雪山 熊猫", "可爱的熊猫在雪山") != 1 {
 		t.Fatal("title coverage is not literal term coverage")
+	}
+}
+
+// slowDiversify states the selection rule directly, one page parse per look.
+func slowDiversify(ranked []search.MediaResult, limit int) []search.MediaResult {
+	var out []search.MediaResult
+	count := func(match func(search.MediaResult) bool, in []search.MediaResult) (n float64) {
+		for _, r := range in {
+			if match(r) {
+				n++
+			}
+		}
+		return n
+	}
+	image := func(r search.MediaResult) bool { return r.Category == search.CatImage }
+	video := func(r search.MediaResult) bool { return r.Category == search.CatVideo }
+	mixed := count(image, ranked) > 0 && count(video, ranked) > 0
+	rest := append([]search.MediaResult(nil), ranked...)
+	for len(rest) > 0 && len(out) < limit {
+		pick, best := 0, -1.0
+		for i, r := range rest {
+			if r.RankScore < rest[0].RankScore-0.20 {
+				break
+			}
+			score := r.RankScore - 0.09*count(func(o search.MediaResult) bool { return siteOf(o.PageURL) == siteOf(r.PageURL) }, out)
+			if mixed {
+				same, other := count(image, out), count(video, out)
+				if video(r) {
+					same, other = other, same
+				}
+				score -= 0.08 * max(same-other, 0)
+			}
+			if score > best {
+				pick, best = i, score
+			}
+		}
+		out = append(out, rest[pick])
+		rest = append(rest[:pick:pick], rest[pick+1:]...)
+	}
+	return out
+}
+
+func TestDiversifyFollowsItsRule(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	for round := range 200 {
+		ranked := make([]search.MediaResult, random.IntN(40))
+		score := 1.0
+		for i := range ranked {
+			score -= random.Float64() * 0.05
+			category := search.CatImage
+			if round%3 != 0 && random.IntN(3) == 0 {
+				category = search.CatVideo
+			}
+			host := []string{"a.example.com", "www.a.example.com", "B.example.com", "c.example.com", "d.example.com"}[random.IntN(5)]
+			ranked[i] = search.MediaResult{ID: fmt.Sprint(i), Category: category, PageURL: "https://" + host + "/" + fmt.Sprint(i), RankScore: score}
+		}
+		limit := 1 + random.IntN(45)
+		want, got := slowDiversify(ranked, limit), diversify(ranked, limit)
+		if len(got) != len(want) {
+			t.Fatalf("round %d: %d results, want %d", round, len(got), len(want))
+		}
+		for i := range got {
+			if got[i].ID != want[i].ID {
+				t.Fatalf("round %d position %d: %s, want %s", round, i, got[i].ID, want[i].ID)
+			}
+		}
+	}
+}
+
+func BenchmarkRank(b *testing.B) {
+	for _, n := range []int{35, 150, 500} {
+		input := make([]search.MediaResult, n)
+		for i := range input {
+			input[i] = sample(fmt.Sprint(i), fmt.Sprintf("h%d.example.com", i%60))
+			input[i].Title = fmt.Sprintf("Lighthouse at night wallpaper number %d", i)
+			input[i].SourceOrder = i % 120
+			if i%3 == 0 {
+				input[i].Category, input[i].MediaURL = search.CatVideo, ""
+				input[i].PageURL = fmt.Sprintf("https://www.youtube.com/watch?v=abcdefgh%03d", i)
+			}
+		}
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Rank("lighthouse at night", input, n)
+			}
+		})
 	}
 }

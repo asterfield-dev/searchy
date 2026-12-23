@@ -58,8 +58,9 @@ func photoURL(raw string) string {
 	}
 	u, _ := url.Parse(raw)
 	ext := strings.ToLower(path.Ext(u.Path))
+	query := u.Query()
 	for _, key := range []string{"format", "fm", "fmt", "ext"} {
-		if v := strings.ToLower(u.Query().Get(key)); v != "" && v != "jpg" && v != "jpeg" && v != "pjpg" {
+		if v := strings.ToLower(query.Get(key)); v != "" && v != "jpg" && v != "jpeg" && v != "pjpg" {
 			return ""
 		}
 	}
@@ -77,7 +78,7 @@ func photoURL(raw string) string {
 		return raw
 	}
 	// These origins explicitly negotiate JPEG through a documented format flag.
-	if (host == "images.unsplash.com" || host == "images.pexels.com") && (u.Query().Get("fm") == "jpg" || u.Query().Get("format") == "jpg") {
+	if (host == "images.unsplash.com" || host == "images.pexels.com") && (query.Get("fm") == "jpg" || query.Get("format") == "jpg") {
 		return raw
 	}
 	return ""
