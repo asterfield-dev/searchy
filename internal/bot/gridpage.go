@@ -66,6 +66,9 @@ type gridPage struct {
 	// Telegram has the picture and a file id is enough to show it again.
 	img    []byte
 	fileID string
+	// once marks an incomplete page nobody was waiting for: it is good for the
+	// first look, and the next one renders the page again.
+	once bool
 }
 
 // openPage returns a page of the session, starting its render if there is none.
@@ -86,10 +89,18 @@ func (h *Handlers) openPage(s *gridSession, page int) *gridPage {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			p.img = img
-			if !complete && s.pages[page] == p {
-				// Whoever waits gets what there is. The next visit tries again.
-				delete(s.pages, page)
+			if complete || s.pages[page] != p {
+				return
 			}
+			select {
+			case <-p.wanted:
+			default:
+				if p.once = img != nil; p.once {
+					return
+				}
+			}
+			// Whoever waits gets what there is. The next visit tries again.
+			delete(s.pages, page)
 		}()
 		defer h.survive("grid render")
 		img, complete = h.renderPage(s, page, p.wanted)
@@ -109,6 +120,9 @@ func (h *Handlers) awaitPage(ctx context.Context, s *gridSession, page int) (*gr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.once && s.pages[page] == p {
+		delete(s.pages, page)
+	}
 	switch {
 	case p.fileID != "":
 		return p, tg.InputFileString{Data: p.fileID}

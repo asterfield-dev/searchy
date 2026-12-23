@@ -72,8 +72,10 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 ### Fixed
 
 - Every Bing video page after the first failed, and paging skipped some results.
-- Fast typing could leave the picker empty: an older keystroke processed last
-  cancelled the newer search.
+- Fast typing could leave the picker empty: an older keystroke processed last, or
+  a last scroll of the previous list, cancelled the newer search.
+- Of two messages sent to the bot in a row, the first got no reply at all. It now
+  gets one that offers to try again.
 - One bad URL, repeated id or caption cut inside a tag no longer makes Telegram
   refuse the whole inline answer.
 - Videos that take longer than 30 seconds to upload were cut off and recorded as

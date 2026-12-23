@@ -708,3 +708,62 @@ func TestFailedSourceMarksPageDegraded(t *testing.T) {
 		t.Fatalf("page with a failed source: %+v %v", p, err)
 	}
 }
+
+// A scroll of the previous list gets its page, and the search that replaced the
+// list keeps both its caller and its background work.
+func TestScrollLeavesTheNewSearchAlone(t *testing.T) {
+	release := make(chan struct{})
+	started, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
+	e := newEngine(t, Options{Sources: []search.Source{
+		sourceFunc("fast", func(_ context.Context, r search.SourceRequest) (search.SourcePage, error) {
+			if r.Query == "new" {
+				return search.SourcePage{}, nil
+			}
+			return search.SourcePage{Results: media(0, 60)}, nil
+		}),
+		sourceFunc("slow", func(ctx context.Context, r search.SourceRequest) (search.SourcePage, error) {
+			if r.Query != "new" {
+				return search.SourcePage{}, nil
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return search.SourcePage{Results: media(100, 30)}, nil
+			case <-ctx.Done():
+				canceled <- struct{}{}
+				return search.SourcePage{}, ctx.Err()
+			}
+		}),
+	}})
+	r := request()
+	r.Query = "old"
+	first, err := e.SearchPage(context.Background(), r)
+	if err != nil || first.NextOffset == "" {
+		t.Fatalf("old list: %+v %v", first, err)
+	}
+	newest := request()
+	newest.Query = "new"
+	type result struct {
+		page search.Page
+		err  error
+	}
+	out := make(chan result, 1)
+	go func() {
+		page, err := e.SearchPage(context.Background(), newest)
+		out <- result{page, err}
+	}()
+	receive(t, started)
+	r.Offset = first.NextOffset
+	if page, err := e.SearchPage(context.Background(), r); err != nil || len(page.Results) == 0 {
+		t.Fatalf("scroll: %d results, %v", len(page.Results), err)
+	}
+	select {
+	case <-canceled:
+		t.Fatal("the scroll cancelled the sources of the new search")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	if got := receive(t, out); got.err != nil || len(got.page.Results) == 0 {
+		t.Fatalf("new search: %d results, %v", len(got.page.Results), got.err)
+	}
+}

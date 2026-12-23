@@ -71,6 +71,12 @@ func newLangCache() *lru.LRU[int64, string] {
 	return lru.NewLRU[int64, string](8192, nil, 30*time.Minute)
 }
 
+// newOnlyLangCache is for a bot without core, where nothing else remembers what
+// a user picked: a language leaves only to make room.
+func newOnlyLangCache() *lru.LRU[int64, string] {
+	return lru.NewLRU[int64, string](8192, nil, 0)
+}
+
 type Options struct {
 	Backend         search.Backend
 	Aggregator      *search.Aggregator
@@ -96,6 +102,10 @@ func NewHandlers(o Options) *Handlers {
 		backend = search.LegacyBackend{Aggregator: o.Aggregator, Shared: true}
 	}
 	ahead, _ := backend.(search.AheadBackend)
+	languages := newLangCache()
+	if o.Core == nil {
+		languages = newOnlyLangCache()
+	}
 	return &Handlers{
 		backend:         backend,
 		ahead:           ahead,
@@ -114,7 +124,7 @@ func NewHandlers(o Options) *Handlers {
 		workers:         updateWorkers(o.Workers),
 		requestTimeout:  o.RequestTimeout,
 		watchInterval:   watchInterval,
-		langCache:       newLangCache(),
+		langCache:       languages,
 		resultMeta:      lru.NewLRU[string, resultMeta](8192, nil, time.Hour),
 		// A session keeps the picture of a page only until Telegram has it.
 		grids:      lru.NewLRU(1024, func(_ string, s *gridSession) { s.cancel() }, time.Hour),
@@ -237,15 +247,16 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		h.touchCore(&iq.From, nil) // inline has no chat context → DM/0 presence rollup
 	}
 
+	next := page.NextOffset
 	if len(inline) == 0 && !continuation {
-		inline = emptyResult(lang, q)
+		inline, next = emptyResult(lang, q), "" // "nothing found" has no second page
 	}
 	cacheTime := h.inlineCacheTime
 	if page.Degraded {
 		// tg's zero means Telegram's 300s default, so send an explicit short TTL.
 		cacheTime = 1
 	}
-	answerTime := h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
+	answerTime := h.answer(dctx, iq.ID, inline, next, cacheTime)
 	// ms runs from a worker taking the update to the finished answer. answer_ms,
 	// the call that delivers it, comes on top. What search_ms and links_ms leave
 	// of ms went to the debounce delay and the language lookup.

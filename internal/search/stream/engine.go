@@ -147,6 +147,7 @@ type subscription struct {
 	s      *session
 	key    [32]byte
 	cancel context.CancelFunc
+	scroll bool // asks for more of a list the user already has
 }
 
 type lease struct {
@@ -339,16 +340,25 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 		e.promoteLocked(s)
 	}
 	e.lru.MoveToFront(s.element)
+	// A scroll of the list still on the screen can arrive after the search that
+	// will replace it. It gets its page, and the search keeps its interest.
+	guest := false
 	for old := range e.owners[owner] {
-		if old.key != key {
+		switch {
+		case old.key == key:
+		case r.Offset != "" && !old.scroll:
+			guest = true
+		default:
 			old.cancel()
 		}
 	}
-	if old := e.leases[owner]; old != nil && old.s != s {
+	if old := e.leases[owner]; old != nil && old.s != s && !guest {
 		e.dropLeaseLocked(old)
 	}
 	if index < len(s.pages) {
-		e.leaseLocked(owner, s)
+		if !guest {
+			e.leaseLocked(owner, s)
+		}
 		page := e.pageLocked(s, index, key, owner)
 		e.mu.Unlock()
 		return page, nil
@@ -357,7 +367,7 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 		e.mu.Unlock()
 		return search.Page{}, search.ErrBusy
 	}
-	sub := &subscription{s: s, key: key, cancel: cancel}
+	sub := &subscription{s: s, key: key, cancel: cancel, scroll: r.Offset != ""}
 	if e.owners[owner] == nil {
 		e.owners[owner] = make(map[*subscription]struct{})
 	}
@@ -372,7 +382,9 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			return search.Page{}, search.ErrBusy
 		}
 	}
-	e.leaseLocked(owner, s)
+	if !guest {
+		e.leaseLocked(owner, s)
+	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()

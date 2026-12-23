@@ -108,7 +108,13 @@ func (h *Handlers) runGridSearch(ctx context.Context, chatID int64, threadID int
 		Limit: h.maxResults, WaitAll: true,
 	})
 	cancel()
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		// The same person's next message in this chat took the search over. This
+		// one was sent on purpose too, unlike a keystroke, so it gets a reply.
+		h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "search.busy"))
 		return
 	}
 	results := page.Results
@@ -215,9 +221,14 @@ var errNoPicture = errors.New("no picture could be downloaded")
 // photoSource is one place to get a picked picture from, and how long the
 // download may take.
 type photoSource struct {
-	url    string
-	within time.Duration
+	url      string
+	within   time.Duration
+	original bool // may weigh as much as Telegram takes, so it needs a slot
 }
+
+// originalSlots bounds the originals held in memory at once. A pick that finds
+// no slot in time sends the preview.
+var originalSlots = make(chan struct{}, 8)
 
 // imageSources lists where a picked image can come from, the best first. The
 // original is unchecked: its host may be dead, slow or serve something else.
@@ -232,7 +243,7 @@ func imageSources(r search.MediaResult) []photoSource {
 		if url == original {
 			within = originalDeadline
 		}
-		sources = append(sources, photoSource{url, within})
+		sources = append(sources, photoSource{url, within, url == original})
 	}
 	return sources
 }
@@ -243,14 +254,29 @@ func imageSources(r search.MediaResult) []photoSource {
 func (h *Handlers) sendBestPhoto(ctx context.Context, chatID int64, sources []photoSource, opts tg.CaptionOptions) (tg.Message, error) {
 	allCtx, cancel := context.WithTimeout(ctx, pickDeadline)
 	defer cancel()
+	over := make(chan struct{})
+	defer close(over)
 	pictures := make([]chan []byte, len(sources))
 	for i, source := range sources {
 		pictures[i] = make(chan []byte, 1)
 		go func() {
 			fetchCtx, cancel := context.WithTimeout(allCtx, source.within)
 			defer cancel()
+			if source.original {
+				// An original is held in memory until Telegram has it, twice.
+				select {
+				case originalSlots <- struct{}{}:
+					defer func() { <-originalSlots }()
+				case <-fetchCtx.Done():
+					pictures[i] <- nil
+					return
+				}
+			}
 			data, _ := h.media.fetch(fetchCtx, source.url, maxPhotoBytes)
 			pictures[i] <- data
+			if data != nil && source.original {
+				<-over
+			}
 		}()
 	}
 	err := errNoPicture
@@ -322,7 +348,7 @@ func (h *Handlers) sendVideoCard(ctx context.Context, chatID int64, threadID int
 	}
 	var covers []photoSource
 	for _, url := range distinctURLs(r.ThumbURL, r.TileURL) {
-		covers = append(covers, photoSource{url, pickDeadline})
+		covers = append(covers, photoSource{url: url, within: pickDeadline})
 	}
 	sent, err := h.sendBestPhoto(ctx, chatID, covers, tg.CaptionOptions{
 		ThreadID: threadID, Caption: videoCaption(r), Markup: videoButtons(r, lang, download),

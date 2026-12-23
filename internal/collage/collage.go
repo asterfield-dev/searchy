@@ -62,7 +62,15 @@ var (
 	// call: a decoded cover can hold maxDecodePixels, and more decoders than cores
 	// would only raise the memory peak.
 	decodeSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
+	// bigDecode lets one big cover through at a time. A progressive JPEG of
+	// maxDecodePixels takes up to 240 MB while it is decoded, whatever the size
+	// of its file.
+	bigDecode sync.Mutex
 )
+
+// bigPixels is where a cover counts as big. Previews of the search sources have
+// under a tenth of it.
+const bigPixels = 2 * 1024 * 1024
 
 func init() {
 	if ft, err := opentype.Parse(gobold.TTF); err == nil {
@@ -111,6 +119,10 @@ func Render(cells []Cell) ([]byte, error) {
 		// Tiles never overlap, so the covers can be drawn into the shared canvas
 		// at the same time.
 		covers.Go(func() {
+			if declaredPixels(cell.Data) > bigPixels {
+				bigDecode.Lock()
+				defer bigDecode.Unlock()
+			}
 			decodeSlots <- struct{}{}
 			defer func() { <-decodeSlots }()
 			if img := decodeCover(cell.Data); img != nil {
@@ -158,11 +170,23 @@ func decodeCover(data []byte) (img image.Image) {
 // allocation. Oversized/undecodable data falls through to the placeholder tile,
 // keeping numbering aligned with the pick buttons.
 func safeToDecode(data []byte) bool {
+	pixels := declaredPixels(data)
+	return pixels > 0 && pixels <= maxDecodePixels
+}
+
+// declaredPixels returns width×height from the image header, or 0 when there is
+// no usable header.
+func declaredPixels(data []byte) (pixels int64) {
+	defer func() {
+		if recover() != nil {
+			pixels = 0
+		}
+	}()
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return false
+		return 0
 	}
-	return int64(cfg.Width)*int64(cfg.Height) <= maxDecodePixels
+	return int64(cfg.Width) * int64(cfg.Height)
 }
 
 // drawCover scales src to fully cover rect (center-cropping the overflow axis).
