@@ -136,8 +136,8 @@ func bingSignedCopy(u *url.URL) bool {
 
 // tileWidth is the width of a picker tile. A tile is about 100dp high, 275 to
 // 300 pixels on a phone. For 24 previews the mean was 10 KB at 240 pixels, 18 KB
-// at 320 and 22 KB at 360, against 42 KB in full: 320 more than halves the download
-// and 240 would be enlarged almost twice.
+// at 320 and 22 KB at 360, against 42 KB in full: 320 more than halves the
+// download, and 240 would be enlarged almost twice.
 const tileWidth = "320"
 
 // tileURL returns a lighter JPEG of the same picture and shape, or "" when the
