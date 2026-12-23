@@ -28,7 +28,7 @@ func previews(start, count int) []search.MediaResult {
 func (e *Engine) photosChecked() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.photoChecks == 0 && e.jobs == 0 && e.ahead.jobs == 0
+	return e.photoChecks == 0 && e.ahead.photoChecks == 0 && e.jobs == 0 && e.ahead.jobs == 0
 }
 
 func TestCheckedOriginalsReplacePreviewsOnLaterPages(t *testing.T) {
@@ -126,5 +126,33 @@ func TestOnlyPausedSourcesAreNotAnEmptyResult(t *testing.T) {
 	start := time.Now()
 	if p, err := e.SearchPage(context.Background(), request()); err != nil || len(p.Results) != 0 || time.Since(start) > time.Second {
 		t.Fatalf("honest empty answer: %+v, %v", p, err)
+	}
+}
+
+func TestGuessedPhotosDoNotWaitForTheSearchOnScreen(t *testing.T) {
+	gate, calls := make(chan struct{}), make(chan struct{}, 128)
+	e := newEngine(t, Options{Suggester: suggests("blue whale"), Sources: []search.Source{tolerantSource(func(_ context.Context, r search.SourceRequest) (search.SourcePage, error) {
+		if r.Query == "blue whale" {
+			return search.SourcePage{Results: previews(100, 35)}, nil
+		}
+		return search.SourcePage{Results: previews(0, 60)}, nil
+	})}, Photos: fakePhotos(func(ctx context.Context, url string) (int, int, bool) {
+		if !strings.Contains(url, "/1") || len(url) < len("https://original.test/100.jpg") {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+			return 0, 0, false
+		}
+		calls <- struct{}{}
+		return 3000, 2000, true
+	})})
+	defer close(gate)
+	if _, err := e.SearchPage(context.Background(), typed("blue w")); err != nil {
+		t.Fatal(err)
+	}
+	e.SearchAhead(typed("blue w"))
+	for range maxAheadPhotos {
+		receive(t, calls)
 	}
 }

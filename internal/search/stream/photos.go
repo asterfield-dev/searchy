@@ -10,12 +10,13 @@ import (
 // originals are checked in the background for results nobody has seen yet:
 // pages prepared ahead and pages after the first usually get them.
 const (
-	maxPhotoChecks    = 24 // across all sessions; one check costs about 45 KB
+	maxPhotoChecks    = 24 // for searches somebody made; one check costs about 45 KB
 	photoCheckTimeout = 2 * time.Second
-	// Most guesses are never looked at, so they get the pictures a user would
-	// see first and at most half of the slots.
+	// Most guesses are never looked at, so only the pictures a user would see
+	// first are checked. The slots are their own: the search shown right now
+	// fills the ones above at the very moment a guess needs some.
 	maxAheadPhotos      = 8
-	maxAheadPhotoChecks = maxPhotoChecks / 2
+	maxAheadPhotoChecks = 12
 )
 
 // checkPhotosLocked checks the originals on the page that comes next.
@@ -24,30 +25,30 @@ func (e *Engine) checkPhotosLocked(s *session) {
 	if e.options.Photos == nil || s.waitAll || s.evicted || e.closed {
 		return
 	}
-	count, slots := s.limit, maxPhotoChecks
+	count, slots, used := s.limit, maxPhotoChecks, &e.photoChecks
 	if s.ahead {
-		count, slots = min(count, maxAheadPhotos), maxAheadPhotoChecks
+		count, slots, used = min(count, maxAheadPhotos), maxAheadPhotoChecks, &e.ahead.photoChecks
 	}
 	for _, r := range s.pool[:min(count, len(s.pool))] {
-		if e.photoChecks >= slots {
+		if *used >= slots {
 			return
 		}
 		if _, done := s.checked[r.ID]; done || r.OriginalURL == "" || r.ID == "" {
 			continue
 		}
 		s.checked[r.ID] = struct{}{}
-		e.photoChecks++
-		go e.checkPhoto(s, r.ID, r.OriginalURL)
+		*used++
+		go e.checkPhoto(s, r.ID, r.OriginalURL, used)
 	}
 }
 
-func (e *Engine) checkPhoto(s *session, id, original string) {
+func (e *Engine) checkPhoto(s *session, id, original string, used *int) {
 	ctx, cancel := context.WithTimeout(e.ctx, photoCheckTimeout)
 	width, height, ok := e.options.Photos.CheckPhoto(ctx, original)
 	cancel()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.photoChecks--
+	*used--
 	// The result may have been shown meanwhile. A page never changes after it
 	// was returned, so then the preview stays.
 	for i := range s.pool {

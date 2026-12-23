@@ -38,6 +38,7 @@ type aheadState struct {
 	calls       int
 	sessions    int
 	suggesting  int
+	photoChecks int
 	tokens      float64
 	refilled    time.Time
 	pausedUntil time.Time
