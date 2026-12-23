@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -77,7 +76,6 @@ type Options struct {
 	Aggregator      *search.Aggregator
 	Telegram        *tg.Client
 	Logger          *slog.Logger
-	HTTPClient      *http.Client // unused: found media goes through the bot's own guarded client
 	Store           *db.Store
 	Core            *core.Core
 	Vido            *vidobridge.Bridge
@@ -518,20 +516,20 @@ func (h *Handlers) langCached(u *tg.User) string {
 }
 
 // coreUserLang reads the user's resolved personal language from core on a cache
-// miss, memoizing it. ok is false when there is none or core is unset or
-// unreachable; inTime is false when the lookup ran out of time, which says
-// nothing about what core has saved.
-func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (lang string, ok, inTime bool) {
+// miss, memoizing it. ok is false when there is none; answered is false when core
+// did not say, which means nothing about what it has saved.
+func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (lang string, ok, answered bool) {
 	if h.core == nil {
 		return "", false, true
 	}
 	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if l, ok := h.core.EffectiveLanguage(c, u.ID, nil, core.ScopeUser); ok {
-		h.langCache.Add(u.ID, l)
-		return l, true, true
+	l, err := h.core.EffectiveLanguage(c, u.ID, nil, core.ScopeUser)
+	if err != nil || l == "" {
+		return "", false, err == nil
 	}
-	return "", false, c.Err() == nil
+	h.langCache.Add(u.ID, l)
+	return l, true, true
 }
 
 // langResolve returns the user's language, consulting core on a cache miss (used
@@ -566,14 +564,14 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 	if l, ok := h.langCache.Get(u.ID); ok {
 		return l
 	}
-	saved, ok, inTime := h.coreUserLang(ctx, u)
+	saved, ok, answered := h.coreUserLang(ctx, u)
 	if ok {
 		return saved
 	}
 	l := i18n.Resolve(u.LanguageCode)
-	if inTime {
+	if answered {
 		// Core keeps one claim per bot, so a detected language written after a
-		// lookup that timed out would erase the one the user picked.
+		// lookup that failed would erase the one the user picked.
 		h.setLanguage(u.ID, l, core.SourceAuto)
 	}
 	return l

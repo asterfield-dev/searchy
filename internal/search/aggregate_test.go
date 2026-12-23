@@ -394,3 +394,31 @@ func media(id string, category Category, pool Pool, pageURL, title string, score
 		Width: 1280, Height: 720,
 	}
 }
+
+func TestSharedSearchReleasesACallerThatGaveUp(t *testing.T) {
+	gate := make(chan struct{})
+	provider := &fakeProvider{fn: func(SearchRequest) (SearchResponse, error) {
+		<-gate
+		return SearchResponse{Results: []MediaResult{{ID: "1", Category: CatImage, MediaURL: "https://a.example/1.jpg"}}}, nil
+	}}
+	aggregator := testAggregator(provider, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		aggregator.SearchShared(ctx, "red panda", []Category{CatImage}, 0, "en")
+	}()
+	for len(provider.requests()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-left:
+	case <-time.After(time.Second):
+		t.Fatal("an abandoned request waited for the shared search")
+	}
+	close(gate)
+	if results, _, _ := aggregator.SearchShared(context.Background(), "red panda", []Category{CatImage}, 0, "en"); len(results) != 1 {
+		t.Fatalf("the shared search did not finish for the others: %d results", len(results))
+	}
+}

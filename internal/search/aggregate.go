@@ -91,7 +91,7 @@ func (a *Aggregator) SearchShared(ctx context.Context, query string, cats []Cate
 		return e.results, e.hasMore, e.degraded
 	}
 
-	v, _, _ := a.sf.Do(key, func() (any, error) {
+	shared := a.sf.DoChan(key, func() (any, error) {
 		if e, ok := a.cache.Get(key); ok {
 			return e, nil
 		}
@@ -104,9 +104,15 @@ func (a *Aggregator) SearchShared(ctx context.Context, query string, cats []Cate
 		}
 		return e, nil
 	})
-
-	e, _ := v.(cacheEntry)
-	return e.results, e.hasMore, e.degraded
+	// The search goes on for the others, but a caller whose user typed on must
+	// not keep a worker busy until it ends.
+	select {
+	case result := <-shared:
+		e, _ := result.Val.(cacheEntry)
+		return e.results, e.hasMore, e.degraded
+	case <-ctx.Done():
+		return nil, false, true
+	}
 }
 
 // SearchBounded is used by the backend adapter, where the request's remaining

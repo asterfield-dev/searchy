@@ -175,6 +175,10 @@ func (h *Handlers) onDownloadCallback(ctx context.Context, cq *tg.CallbackQuery,
 		h.answerCB(ctx, cq.ID, i18n.T(lang, searchyDownloadErrorKey(current.MessageKey)), true)
 		return
 	}
+	if state.Status == "delivered" {
+		h.answerCB(ctx, cq.ID, i18n.T(lang, "download.delivered"), false)
+		return
+	}
 	text := i18n.T(lang, "download.queued")
 	if state.Status != "queued" {
 		text = i18n.T(lang, "download.in_progress")

@@ -39,8 +39,8 @@ func TestOpenKeepsPoolWhenCoreIsDown(t *testing.T) {
 	c.Touch(ctx, TouchArgs{UserID: 1})
 	c.SetLanguage(ctx, ScopeUser, 1, "en", SourceManual)
 	c.ClearLanguage(ctx, ScopeUser, 1)
-	if lang, ok := c.EffectiveLanguage(ctx, 1, nil, ScopeUser); ok || lang != "" {
-		t.Fatalf("EffectiveLanguage without core = %q, %v; want \"\", false", lang, ok)
+	if lang, err := c.EffectiveLanguage(ctx, 1, nil, ScopeUser); err == nil || lang != "" {
+		t.Fatalf("EffectiveLanguage while core is down = %q, %v; want an error, a language may be saved", lang, err)
 	}
 }
 
@@ -55,8 +55,8 @@ func TestNilCoreMethodsAreNoOps(t *testing.T) {
 	c.Touch(ctx, TouchArgs{UserID: 1, Username: "u", TelegramLang: "en"})
 	c.SetLanguage(ctx, ScopeUser, 1, "en", SourceManual)
 	c.ClearLanguage(ctx, ScopeUser, 1)
-	if lang, ok := c.EffectiveLanguage(ctx, 1, nil, ScopeUser); ok || lang != "" {
-		t.Fatalf("nil Core.EffectiveLanguage = %q, %v; want \"\", false", lang, ok)
+	if lang, err := c.EffectiveLanguage(ctx, 1, nil, ScopeUser); err != nil || lang != "" {
+		t.Fatalf("nil Core.EffectiveLanguage = %q, %v; want none and no error", lang, err)
 	}
 	if c.ready() {
 		t.Fatal("nil Core must not report ready")
@@ -73,8 +73,8 @@ func TestZeroValueCoreIsNotReady(t *testing.T) {
 	c.Touch(ctx, TouchArgs{UserID: 2})
 	c.SetLanguage(ctx, ScopeChat, -5, "uk", SourceAuto)
 	c.ClearLanguage(ctx, ScopeChat, -5)
-	if _, ok := c.EffectiveLanguage(ctx, 2, nil, ScopeChat); ok {
-		t.Fatal("zero Core.EffectiveLanguage must report not-found")
+	if lang, err := c.EffectiveLanguage(ctx, 2, nil, ScopeChat); err != nil || lang != "" {
+		t.Fatal("zero Core.EffectiveLanguage must report no preference")
 	}
 }
 

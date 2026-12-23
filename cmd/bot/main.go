@@ -115,7 +115,6 @@ func main() {
 		Backend:         backend,
 		Telegram:        api,
 		Logger:          logger,
-		HTTPClient:      client,
 		Store:           store,
 		Core:            coreStore,
 		Vido:            bridge,

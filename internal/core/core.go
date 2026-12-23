@@ -9,9 +9,11 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -130,17 +132,20 @@ func (c *Core) ClearLanguage(ctx context.Context, scope string, subjectID int64)
 
 // EffectiveLanguage returns the resolved language for a user in an optional chat.
 // prefer is ScopeUser (personal surfaces — settings/stats/DM) or ScopeChat (group
-// broadcast). ok is false when core is unreachable or no preference is set.
-func (c *Core) EffectiveLanguage(ctx context.Context, userID int64, chatID *int64, prefer string) (string, bool) {
+// broadcast). It is empty when no preference is set or core is not configured. An
+// error means that core did not answer: a preference may exist all the same.
+func (c *Core) EffectiveLanguage(ctx context.Context, userID int64, chatID *int64, prefer string) (string, error) {
 	if !c.ready() {
-		return "", false
+		return "", nil
 	}
 	var lang *string
-	err := c.pool.QueryRow(ctx, `SELECT core.effective_language($1,$2,$3)`, userID, chatID, prefer).Scan(&lang)
-	if err != nil || lang == nil || *lang == "" {
-		return "", false
+	if err := c.pool.QueryRow(ctx, `SELECT core.effective_language($1,$2,$3)`, userID, chatID, prefer).Scan(&lang); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("read language: %w", err)
 	}
-	return *lang, true
+	if lang == nil {
+		return "", nil
+	}
+	return *lang, nil
 }
 
 // ns maps "" to nil so empty strings pass as SQL NULL.

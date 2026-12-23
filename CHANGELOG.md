@@ -83,8 +83,12 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
   two minutes.
 - A crafted grid button with a negative page number crashed the bot.
 - `/stats` showed zeros when the database did not answer, for ten minutes.
-- A saved language could be lost for the rest of the run when its lookup was cut
-  short by the next keystroke.
+- A saved language could be lost when its lookup was cut short by the next
+  keystroke, or overwritten when `/start` could not read it.
+- The download button of a video that has already arrived says so instead of "in
+  progress".
+- With `SEARCH_BACKEND=searxng` an abandoned query no longer keeps a worker busy
+  until its search ends.
 - Two grids drawn at the same moment could mix up their number badges.
 - Panels answer in the forum topic they were opened in.
 - Images built by hand called themselves `1.0.0-alpha.2`. They now say `dev`.
@@ -94,7 +98,8 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 - Pictures are downloaded only from public internet addresses, checked at the
   moment of connecting. A search result pointing at a private address, or at a
   name that resolves to one, could make the bot send a request inside its own
-  network.
+  network. These downloads ignore `HTTPS_PROXY`: through a proxy the check would
+  only see the proxy.
 - Go moves from 1.26.11 to 1.26.12, which fixes excessive memory use while
   decoding JSON (GO-2026-7038) and three faults in `net/http` (GO-2026-7049,
   GO-2026-7051, GO-2026-7052).

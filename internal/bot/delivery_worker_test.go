@@ -451,6 +451,23 @@ func TestWorkersStopWithoutAWord(t *testing.T) {
 	(&Handlers{}).RunNotificationWorker(context.Background())
 }
 
+// Nothing is in progress any more, and there is nothing to watch.
+func TestDownloadButtonOfADeliveredJobSaysSo(t *testing.T) {
+	postgres := newFakePostgres(t, func(string) ([]string, error) { return []string{"5", "delivered", "-"}, nil })
+	h, calls := newGridHandlers(t)
+	h.vido = postgres.bridge(t)
+	h.onCallback(context.Background(), &tg.CallbackQuery{
+		ID: "again", Data: videoCallbackPrefix + strings.Repeat("a", 32), From: tg.User{ID: 7},
+		Message: &tg.Message{MessageID: 10, Chat: tg.Chat{ID: 42, Type: tg.ChatPrivate}},
+	})
+	if fields := receiveTelegramCall(t, calls, "answerCallbackQuery"); fields["text"] != i18n.T("en", "download.delivered") {
+		t.Errorf("answer = %v", fields)
+	}
+	if h.watches.len() != 0 {
+		t.Error("a delivered job is being watched")
+	}
+}
+
 // The reason is looked up separately. When that lookup failed, the button said
 // the download was in progress, and nothing more ever came.
 func TestDownloadButtonOfAFailedJobSaysSo(t *testing.T) {

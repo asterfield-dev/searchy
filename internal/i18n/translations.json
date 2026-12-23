@@ -899,6 +899,24 @@
     "cs": "Toto stahování již probíhá.",
     "tr": "Bu indirme zaten devam ediyor."
   },
+  "download.delivered": {
+    "en": "This media has already been sent.",
+    "ru": "Это медиа уже отправлено.",
+    "uk": "Це медіа вже надіслано.",
+    "es": "Este contenido ya se ha enviado.",
+    "fr": "Ce média a déjà été envoyé.",
+    "zh": "此媒体已发送。",
+    "ja": "このメディアは送信済みです。",
+    "ar": "تم إرسال هذه الوسائط بالفعل.",
+    "de": "Dieses Medium wurde bereits gesendet.",
+    "be": "Гэтае медыя ўжо адпраўлена.",
+    "sv": "Mediet har redan skickats.",
+    "it": "Questo contenuto è già stato inviato.",
+    "ca": "Aquest contingut ja s'ha enviat.",
+    "pl": "Te multimedia zostały już wysłane.",
+    "cs": "Toto médium již bylo odesláno.",
+    "tr": "Bu medya zaten gönderildi."
+  },
   "download.failed": {
     "en": "Could not download this media. It may be private, restricted, or unavailable.",
     "ru": "Не удалось скачать медиа. Возможно, оно приватное, ограничено или недоступно.",
