@@ -26,6 +26,7 @@ type Page struct {
 	Results    []MediaResult
 	NextOffset string
 	Degraded   bool
+	Ahead      bool // the search had been started before this request arrived
 }
 
 var (
@@ -41,6 +42,49 @@ var (
 
 type Backend interface {
 	SearchPage(context.Context, PageRequest) (Page, error)
+}
+
+// AheadBackend can prepare the search a user is likely to finish typing. The
+// call returns at once. The request is transient like any other: nothing about
+// it is stored or logged beyond the bounded result session it may warm up.
+type AheadBackend interface {
+	SearchAhead(PageRequest)
+}
+
+// Suggester completes a partly typed query, best guess first.
+type Suggester interface {
+	Suggest(ctx context.Context, query, language string) ([]string, error)
+}
+
+// AheadSource marks a source that tolerates guesses. Sources that rate-limit
+// after a handful of requests stay out of speculative work.
+type AheadSource interface {
+	SearchesAhead() bool
+}
+
+// FailureReason names why a source failed in a form that is safe to log.
+// Provider errors can echo request URLs, so their text never leaves here: an
+// error either implements Reason() with a fixed vocabulary or is "unknown".
+func FailureReason(err error) string {
+	var reasoned interface{ Reason() string }
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrSourcePaused):
+		return "paused"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, ErrBusy):
+		return "busy"
+	case errors.Is(err, ErrInvalidCursor):
+		return "cursor"
+	case errors.As(err, &reasoned):
+		return reasoned.Reason()
+	default:
+		return "unknown"
+	}
 }
 
 // Source cursors contain provider continuation state, never a URL with an

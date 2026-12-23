@@ -31,9 +31,10 @@ type Config struct {
 	NativeTimeout        time.Duration
 	NativeFirstPageWait  time.Duration
 	SearchMaxConcurrent  int
+	SearchAhead          bool          // start the likely full query while the user types
 	RequestTimeout       time.Duration // per backend call
 	MaxResults           int           // hard cap per inline answer (Telegram max 50)
-	DebounceDelay        time.Duration // inline debounce per user
+	DebounceDelay        time.Duration // extra inline debounce per user; Telegram clients already wait 400ms
 	DiscoveryPercent     int           // long-tail share for a healthy core result set
 	DiscoveryWeakPercent int           // long-tail share for a weak core result set
 
@@ -87,10 +88,11 @@ func Load() (*Config, error) {
 		NativeTimeout:          envDur("NATIVE_TIMEOUT", 3500*time.Millisecond),
 		NativeFirstPageWait:    envDur("NATIVE_FIRST_PAGE_WAIT", 800*time.Millisecond),
 		SearchMaxConcurrent:    envInt("SEARCH_MAX_CONCURRENT", 8),
+		SearchAhead:            envBool("SEARCH_AHEAD", true),
 		// Covers the parallel primary pools plus one bounded English core fallback.
 		RequestTimeout:        envDur("REQUEST_TIMEOUT", 8*time.Second),
 		MaxResults:            envInt("MAX_RESULTS", 50),
-		DebounceDelay:         envDur("DEBOUNCE_DELAY", 150*time.Millisecond),
+		DebounceDelay:         envDur("DEBOUNCE_DELAY", 0),
 		DiscoveryPercent:      envInt("DISCOVERY_PERCENT", 30),
 		DiscoveryWeakPercent:  envInt("DISCOVERY_WEAK_PERCENT", 50),
 		CacheTTL:              envDur("CACHE_TTL", 5*time.Minute),

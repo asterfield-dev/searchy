@@ -59,6 +59,10 @@ type MediaResult struct {
 	MediaURL string
 	// ThumbURL is a JPEG thumbnail. Mandatory for video inline results.
 	ThumbURL string
+	// TileURL is a small JPEG of the same picture for picker tiles and grid
+	// cells, where a full thumbnail only costs download time. Empty means the
+	// source has no lighter variant: use Tile().
+	TileURL string
 	// PageURL is the human-facing page (watch/source page). Used as the message
 	// body for video results and as the target of the "Download" handoff button.
 	PageURL string
@@ -84,6 +88,14 @@ type MediaResult struct {
 
 	// Caption is a pre-rendered HTML caption (<=1024 chars).
 	Caption string
+}
+
+// Tile returns the lightest JPEG that still fills a picker tile.
+func (r MediaResult) Tile() string {
+	if r.TileURL != "" {
+		return r.TileURL
+	}
+	return r.ThumbURL
 }
 
 // SearchLanguage maps searchy's 16 UI language codes to locales accepted by
