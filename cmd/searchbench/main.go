@@ -421,9 +421,7 @@ func summarizeGroups(rows []caseReport, legacy bool) map[string]summary {
 
 func usableHTTPS(result search.MediaResult) bool {
 	required := []string{result.MediaURL}
-	if result.Category == search.CatImage {
-		required = []string{result.MediaURL}
-	} else {
+	if result.Category != search.CatImage {
 		required = []string{result.ThumbURL, result.PageURL}
 	}
 	for _, raw := range required {
