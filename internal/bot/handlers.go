@@ -59,6 +59,7 @@ type Handlers struct {
 	langCache  *lru.LRU[int64, string] // user id -> language
 	resultMeta *lru.LRU[string, resultMeta]
 	grids      *lru.LRU[string, *gridSession] // token -> DM/group grid state
+	warming    chan struct{}                  // slots for pages rendered ahead
 	statsCache *statsCache                    // snapshot cache for /stats panels
 	watches    jobWatches                     // vido jobs that show a chat action
 }
@@ -116,9 +117,9 @@ func NewHandlers(o Options) *Handlers {
 		watchInterval:   watchInterval,
 		langCache:       newLangCache(),
 		resultMeta:      lru.NewLRU[string, resultMeta](8192, nil, time.Hour),
-		// Sessions now memoize rendered page JPEGs, so cap the count to bound memory
-		// (worst case ~5 pages × ~200 KB each per live session).
-		grids:      lru.NewLRU[string, *gridSession](1024, nil, time.Hour),
+		// A session keeps the picture of a page only until Telegram has it.
+		grids:      lru.NewLRU(1024, func(_ string, s *gridSession) { s.cancel() }, time.Hour),
+		warming:    make(chan struct{}, maxWarming),
 		statsCache: newStatsCache(statsTTL(o.StatsCacheTTL)),
 	}
 }
@@ -392,7 +393,13 @@ func (h *Handlers) editPanel(ctx context.Context, chatID, msgID int64, text stri
 	}
 }
 
+// callbackAnswerTimeout bounds the answer to a button. Telegram takes none after
+// a few seconds, and waiting out a rate limit would only hold a worker.
+const callbackAnswerTimeout = 10 * time.Second
+
 func (h *Handlers) answerCB(ctx context.Context, id, text string, alert bool) {
+	ctx, cancel := context.WithTimeout(ctx, callbackAnswerTimeout)
+	defer cancel()
 	if alert {
 		_ = h.api.AnswerCallbackQueryAlert(ctx, id, text)
 		return
@@ -401,6 +408,8 @@ func (h *Handlers) answerCB(ctx context.Context, id, text string, alert bool) {
 }
 
 func (h *Handlers) answerCBURL(ctx context.Context, id, url string) {
+	ctx, cancel := context.WithTimeout(ctx, callbackAnswerTimeout)
+	defer cancel()
 	_ = h.api.AnswerCallbackQueryURL(ctx, id, url)
 }
 

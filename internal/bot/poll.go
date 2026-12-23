@@ -2,6 +2,9 @@ package bot
 
 import (
 	"context"
+	"fmt"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -91,9 +94,25 @@ func (h *Handlers) Run(ctx context.Context) error {
 			go func(update tg.Update) {
 				defer inFlight.Done()
 				defer func() { <-slots }()
+				defer h.survive("update")
 				h.Route(ctx, &update)
 			}(update)
 		}
 	}
 	return nil
+}
+
+// survive, deferred, keeps one bad update from taking the bot down: Telegram
+// would deliver it again after the restart. The panic value stays out of the log
+// unless it comes from the runtime, since it could quote the query.
+func (h *Handlers) survive(where string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	reason := fmt.Sprintf("%T", v)
+	if err, ok := v.(runtime.Error); ok {
+		reason = err.Error()
+	}
+	h.log.Error("panic", "in", where, "reason", reason, "stack", string(debug.Stack()))
 }
