@@ -33,17 +33,22 @@ func TestBingImagesReadSizesAndCopiesFromTheDetailLink(t *testing.T) {
 	for i, want := range []struct {
 		media, page, identity string
 		width, height         int
+		original              string
+		fullWidth, fullHeight int
 	}{
-		// An https original is not certain to answer Telegram: 2560x1600 becomes
-		// the preview, with the preview's own size.
-		{preview, "https://wallpaperaccess.com/lighthouse-at-night", "https://wallpaperaccess.com/full/6092584.jpg", 474, 296},
+		// An https original is not certain to answer Telegram: the preview is
+		// sent with its own size, and the original waits to be checked.
+		{preview, "https://wallpaperaccess.com/lighthouse-at-night", "https://wallpaperaccess.com/full/6092584.jpg", 474, 296,
+			"https://wallpaperaccess.com/full/6092584.jpg", 2560, 1600},
 		// The page address arrives with raw spaces.
 		{"https://ts2.mm.bing.net/th?id=OIP.c6WVgOKkbBsXlvRu5MxZDQHaE8&pid=15.1", "https://www.pexels.com/search/lighthouse%20at%20night/",
-			"https://images.pexels.com/photos/18925513/pexels-photo-18925513.jpeg?cs=srgb&dl=pexels-photo-18925513.jpg&fm=jpg", 474, 316},
-		{signedCopy, "https://www.rosphoto.com/vdohnovenie/osenniy_les-4046", "https://www.rosphoto.com/images/u/articles/1509/7_13.jpg", 1400, 927},
+			"https://images.pexels.com/photos/18925513/pexels-photo-18925513.jpeg?cs=srgb&dl=pexels-photo-18925513.jpg&fm=jpg", 474, 316,
+			"https://images.pexels.com/photos/18925513/pexels-photo-18925513.jpeg?cs=srgb&dl=pexels-photo-18925513.jpg&fm=jpg", 6000, 4000},
+		{signedCopy, "https://www.rosphoto.com/vdohnovenie/osenniy_les-4046", "https://www.rosphoto.com/images/u/articles/1509/7_13.jpg", 1400, 927, "", 0, 0},
 	} {
 		r := page.Results[i]
-		if r.MediaURL != want.media || r.PageURL != want.page || r.Width != want.width || r.Height != want.height || r.ID != resultID(search.CatImage, want.identity) {
+		if r.MediaURL != want.media || r.PageURL != want.page || r.Width != want.width || r.Height != want.height || r.ID != resultID(search.CatImage, want.identity) ||
+			r.OriginalURL != want.original || r.OriginalWidth != want.fullWidth || r.OriginalHeight != want.fullHeight {
 			t.Errorf("result %d = %+v\nwant %+v", i, r, want)
 		}
 		if !strings.Contains(r.ThumbURL, ".mm.bing.net/th?id=OIP.") {
@@ -71,23 +76,31 @@ func TestBingChoosesAPhotoThatWillArrive(t *testing.T) {
 		width, height               int
 		want                        string
 		wantWidth, wantHeight       int
+		unchecked                   bool
 	}{
-		{"signed copy", original, signedCopy, "AB", 1400, 927, signedCopy, 1400, 927},
-		{"copy that Bing would cut", original, signedCopy, "AB", 4912, 3264, preview, 474, 314},
-		{"copy of another picture", "http://www.rosphoto.com/other.jpg", signedCopy, "AB", 1400, 927, preview, 474, 313},
-		{"copy of a PNG", "http://a.example.com/x.png", strings.Replace(signedCopy, "www.rosphoto.com%2fimages%2fu%2farticles%2f1509%2f7_13.jpg", "a.example.com%2fx.png", 1), "AB", 800, 600, preview, 474, 355},
-		{"unsigned copy", original, "https://th.bing.com/th/id/R.7a84ada8576333138773d391d89f8561?rik=x&pid=ImgRaw&r=0", "AB", 1400, 927, preview, 474, 313},
-		{"link of another card", original, signedCopy, "CD", 1400, 927, preview, 0, 0},
-		{"unknown size", original, signedCopy, "AB", 0, 0, preview, 0, 0},
-		{"original smaller than a preview", "https://a.example.com/x.jpg", "", "AB", 408, 728, preview, 408, 728},
-		{"very tall original", "https://a.example.com/x.jpg", "", "AB", 600, 4000, preview, 0, 0},
+		{"signed copy", original, signedCopy, "AB", 1400, 927, signedCopy, 1400, 927, false},
+		{"copy that Bing would cut", original, signedCopy, "AB", 4912, 3264, preview, 474, 314, false},
+		{"copy of another picture", "http://www.rosphoto.com/other.jpg", signedCopy, "AB", 1400, 927, preview, 474, 313, false},
+		{"copy of a PNG", "http://a.example.com/x.png", strings.Replace(signedCopy, "www.rosphoto.com%2fimages%2fu%2farticles%2f1509%2f7_13.jpg", "a.example.com%2fx.png", 1), "AB", 800, 600, preview, 474, 355, false},
+		{"unsigned copy", original, "https://th.bing.com/th/id/R.7a84ada8576333138773d391d89f8561?rik=x&pid=ImgRaw&r=0", "AB", 1400, 927, preview, 474, 313, false},
+		{"link of another card", original, signedCopy, "CD", 1400, 927, preview, 0, 0, false},
+		{"unknown size", original, signedCopy, "AB", 0, 0, preview, 0, 0, false},
+		{"original smaller than a preview", "https://a.example.com/x.jpg", "", "AB", 408, 728, preview, 408, 728, false},
+		{"very tall original", "https://a.example.com/x.jpg", "", "AB", 600, 4000, preview, 0, 0, true},
+		{"larger original", "https://a.example.com/x.jpg", "", "AB", 1600, 1200, preview, 474, 355, true},
+		{"original beyond Telegram's limit", "https://a.example.com/x.jpg", "", "AB", 8000, 4000, preview, 474, 237, false},
+		{"original that is not a JPEG", "https://a.example.com/x.webp", "", "AB", 1600, 1200, preview, 474, 355, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			page, err := parseBing([]byte(card(c.media, c.copied, c.linkID, c.width, c.height)), search.CatImage, "Bing images", 1)
 			if err != nil || len(page.Results) != 1 {
 				t.Fatalf("page=%+v err=%v", page, err)
 			}
-			if r := page.Results[0]; r.MediaURL != c.want || r.ThumbURL != preview || r.Width != c.wantWidth || r.Height != c.wantHeight {
+			r := page.Results[0]
+			if (r.OriginalURL != "") != c.unchecked || (c.unchecked && (r.OriginalURL != c.media || r.OriginalWidth != c.width || r.OriginalHeight != c.height)) {
+				t.Fatalf("original %q %dx%d", r.OriginalURL, r.OriginalWidth, r.OriginalHeight)
+			}
+			if r.MediaURL != c.want || r.ThumbURL != preview || r.Width != c.wantWidth || r.Height != c.wantHeight {
 				t.Fatalf("got %s %dx%d, want %s %dx%d", r.MediaURL, r.Width, r.Height, c.want, c.wantWidth, c.wantHeight)
 			}
 		})

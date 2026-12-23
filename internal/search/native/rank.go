@@ -40,10 +40,7 @@ func Rank(query string, candidates []search.MediaResult, limit int) []search.Med
 			if coverage(query, r.Title) > coverage(query, old.Title) {
 				old.Title = r.Title
 			}
-			if quality(r) > quality(old) {
-				old.MediaURL, old.ThumbURL, old.TileURL = r.MediaURL, r.ThumbURL, r.TileURL
-				old.Width, old.Height = r.Width, r.Height
-			}
+			mergePhoto(&old, r)
 			if old.DurationSec == 0 {
 				old.DurationSec = r.DurationSec
 			}
@@ -79,6 +76,25 @@ func Rank(query string, candidates []search.MediaResult, limit int) []search.Med
 		return ranked[i].PageURL < ranked[j].PageURL
 	})
 	return diversify(ranked, limit)
+}
+
+// mergePhoto gives a result the larger of two variants of the same picture, as
+// one set. An unchecked original is kept from either variant, unless the photo
+// to send is already as good.
+func mergePhoto(dst *search.MediaResult, src search.MediaResult) {
+	if src.Width*src.Height > dst.Width*dst.Height {
+		dst.MediaURL, dst.ThumbURL, dst.TileURL = src.MediaURL, src.ThumbURL, src.TileURL
+		dst.Width, dst.Height = src.Width, src.Height
+	}
+	if dst.OriginalURL == "" {
+		dst.OriginalURL, dst.OriginalWidth, dst.OriginalHeight = src.OriginalURL, src.OriginalWidth, src.OriginalHeight
+	}
+	if dst.OriginalURL == "" {
+		return
+	}
+	if canonicalURL(dst.MediaURL) == canonicalURL(dst.OriginalURL) || (dst.Width >= dst.OriginalWidth && dst.Height >= dst.OriginalHeight) {
+		dst.OriginalURL, dst.OriginalWidth, dst.OriginalHeight = "", 0, 0
+	}
 }
 
 func quality(r search.MediaResult) float64 {

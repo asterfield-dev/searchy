@@ -171,16 +171,49 @@ owner's background-search lease without interrupting other users' shared work.
 ## Telegram media compatibility
 
 Native normalization lives in `internal/search/native/media.go`, before results
-reach the bot. It validates public HTTPS URLs, removes unsupported media formats
-and chooses an acceptable provider preview when the original cannot be used.
-Known unsupported photo formats such as SVG, GIF, WebP, AVIF and PNG are not sent
-as `InlineQueryResultPhoto.photo_url`. A JPEG original is used only when its
-advertised dimensions fit the photo constraints; otherwise a compatible preview
-is preferred. Video cards use their JPEG cover, retaining the watch-page URL
-for the Open button and the existing vido download flow.
-The native SearXNG fallback uses the same media-normalization boundary. Known
-oversized originals require a compatible preview, and video identity is
-canonicalized across native and fallback sources before page deduplication.
+reach the bot. It validates public HTTPS URLs and removes media Telegram does not
+take as a photo: SVG, GIF, WebP, AVIF and PNG are never sent as
+`InlineQueryResultPhoto.photo_url`. Video cards use their JPEG cover, retaining
+the watch-page URL for the Open button and the existing vido download flow. Video
+identity is canonicalized across native and fallback sources before page
+deduplication.
+
+Telegram downloads the photo itself when a user picks a card, and sends nothing
+if that fails. Reliability therefore decides which URL is sent:
+
+- Bing and DuckDuckGo images send Bing's preview, 474 pixels wide, with the size
+  of the preview. In a sample of 60 every preview loaded, while 10 of 54 JPEG
+  originals did not: dead links, refusals, lost connections, WebP under a `.jpg`
+  name.
+- The original goes to `MediaResult.OriginalURL` with the size its source claims,
+  if it is an HTTPS JPEG with allowed sides and larger than the preview. It must
+  not be sent before a `PhotoChecker` has accepted it.
+- An HTTP original cannot be sent, but Bing signs its own copy of it. That copy is
+  sent for pictures of up to 1.4 megapixels. Bing cuts it at 2 MiB, and a larger
+  picture would arrive with a black lower part.
+- A DuckDuckGo image without a Bing preview still sends its JPEG original
+  unchecked, or another JPEG preview if the original's sides are not allowed.
+- Wikimedia is a reliable host. It sends the original up to 5 MiB and its
+  1280-pixel thumb above that.
+
+`NewPhotoChecker` (`photo_check.go`) reads a JPEG only up to its size, at most
+256 KiB, and accepts what Telegram documents for a photo URL: status 200, declared
+as `image/jpeg`, a JPEG by its bytes, at most 5 MB, sides of at most 10000 pixels
+together and 20 to 1. A file that does not announce its length passes only if it
+ends within those 256 KiB. Baseline, progressive, grey and CMYK files pass;
+lossless, arithmetic-coded and 12-bit ones do not. It follows up to three HTTPS
+redirects and sends no cookies. The addresses come from the open web, so its HTTP
+client must refuse to connect to private networks; the checker looks only at the
+form of a URL.
+
+`TileURL` is a lighter copy of the thumb for picker tiles: 320 pixels wide from
+Bing, 330 from Wikimedia, `mqdefault` for 16:9 YouTube covers. It is empty where
+no lighter copy is certain to exist.
+
+Bing serves the thumbs of pictures it marks as explicit from
+`*.explicit.bing.net`, sometimes even for moderate searches. Native sources keep
+them only with `SAFE_SEARCH=0`. The SearXNG fallback does not know that setting
+and always drops them; otherwise it uses the same normalization.
 
 The laboratory HTML server in `searchy-lab` fetches, decodes, resizes and
 re-encodes thumbnails as JPEG through its local `/media/` endpoint. A browser can

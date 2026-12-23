@@ -64,7 +64,9 @@ func (b *bing) SearchSource(ctx context.Context, request search.SourceRequest) (
 	if err != nil {
 		return search.SourcePage{}, b.pause.after(err)
 	}
-	return parseBing(body, b.category, b.Name(), first)
+	page, err := parseBing(body, b.category, b.Name(), first)
+	page.Results = safeResults(page.Results, b.safe)
+	return page, err
 }
 
 type flexibleInt int
@@ -310,23 +312,17 @@ func (r bingRecord) image(engine string, order int, markup []byte) (search.Media
 	if !ok {
 		return result, false
 	}
-	// Telegram downloads the photo itself when a card is picked and sends
-	// nothing if that fails, so the choice is by reliability first. A plain GET
-	// failed for 10 of 54 JPEG originals (dead links, refusals, lost connections,
-	// WebP under a .jpg name) and for 53 of 57 unsigned Bing copies. All 60
-	// previews and all 5 signed copies arrived. Bing signs only the copies of
-	// http originals.
+	// Bing's own copy is as reliable as its preview when it is signed: all 5
+	// arrived, against 4 of 57 unsigned ones. Bing signs only the copies of http
+	// originals, which cannot be sent themselves.
 	for _, copied := range []string{link.Get("mediaurl"), link.Get("cdnurl")} {
 		u, err := url.Parse(copied)
 		if err == nil && photoURL(copied) != "" && bingSignedCopy(u) && u.Query().Get("riu") == r.Media &&
 			photoGeometry(width, height) && width*height <= maxCopyPixels {
 			result.MediaURL, result.Width, result.Height = copied, width, height
-			return result, true
+			result.OriginalURL, result.OriginalWidth, result.OriginalHeight = "", 0, 0
+			break
 		}
-	}
-	if providerJPEGPreview(result.ThumbURL) {
-		result.MediaURL = result.ThumbURL
-		result.Width, result.Height = bingPreviewSize(width, height)
 	}
 	return result, true
 }
@@ -348,17 +344,4 @@ func bingDetailLink(markup []byte, id string) url.Values {
 		return nil
 	}
 	return link
-}
-
-// bingPreviewSize returns the size of Bing's preview of an original: 474 pixels
-// wide, never enlarged. It matched 60 of 60 previews to the pixel, none of them
-// taller than twice its width, so taller pictures stay without a size.
-func bingPreviewSize(width, height int) (int, int) {
-	if width <= 0 || height <= 0 || height > 2*width || width > 20*height {
-		return 0, 0
-	}
-	if width <= 474 {
-		return width, height
-	}
-	return 474, 474 * height / width
 }
