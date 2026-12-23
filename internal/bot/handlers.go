@@ -38,7 +38,7 @@ type Handlers struct {
 	api             *tg.Client
 	deb             *debouncer
 	log             *slog.Logger
-	httpClient      *http.Client
+	media           *mediaFetcher
 	store           *db.Store
 	core            *core.Core
 	vido            *vidobridge.Bridge
@@ -67,7 +67,7 @@ type Options struct {
 	Aggregator      *search.Aggregator
 	Telegram        *tg.Client
 	Logger          *slog.Logger
-	HTTPClient      *http.Client
+	HTTPClient      *http.Client // unused: found media goes through the bot's own guarded client
 	Store           *db.Store
 	Core            *core.Core
 	Vido            *vidobridge.Bridge
@@ -92,7 +92,7 @@ func NewHandlers(o Options) *Handlers {
 		api:             o.Telegram,
 		deb:             newDebouncer(o.DebounceDelay),
 		log:             o.Logger,
-		httpClient:      o.HTTPClient,
+		media:           newMediaFetcher(publicHTTPS, publicAddr),
 		store:           o.Store,
 		core:            o.Core,
 		vido:            o.Vido,

@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,9 +37,9 @@ func TestSendGridPickRejectsVideoWithoutCover(t *testing.T) {
 	defer api.Close()
 
 	h := &Handlers{
-		api:        newTestClient(t, api.URL),
-		httpClient: http.DefaultClient,
-		log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		api:   newTestClient(t, api.URL),
+		media: loopbackMedia(),
+		log:   discardLogger(),
 	}
 	h.sendGridPick(context.Background(), 42, 0, &gridSession{
 		lang: "ru",
@@ -81,9 +80,9 @@ func TestSendGridPickSendsVideoOnlyAsPhotoCard(t *testing.T) {
 	defer api.Close()
 
 	h := &Handlers{
-		api:        newTestClient(t, api.URL),
-		httpClient: http.DefaultClient,
-		log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		api:   newTestClient(t, api.URL),
+		media: loopbackMedia(),
+		log:   discardLogger(),
 	}
 	h.sendGridPick(context.Background(), 42, 0, &gridSession{
 		lang: "ru",

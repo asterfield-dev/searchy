@@ -232,7 +232,7 @@ func (h *Handlers) sendGridPick(ctx context.Context, chatID int64, threadID int,
 
 	switch r.Category {
 	case search.CatVideo:
-		data, ok := h.downloadImage(dctx, r.ThumbURL)
+		data, ok := h.media.fetch(dctx, r.ThumbURL, maxCoverBytes)
 		if !ok {
 			h.log.Warn("video cover unavailable",
 				"engine", r.Engine,
@@ -271,7 +271,7 @@ func (h *Handlers) sendGridPick(ctx context.Context, chatID int64, threadID int,
 			}
 		}
 	default: // image
-		if data, ok := h.downloadImage(dctx, coverURL(r)); ok {
+		if data, ok := h.media.fetch(dctx, coverURL(r), maxCoverBytes); ok {
 			if _, err := h.api.SendPhoto(ctx, chatID,
 				tg.InputFileUpload{Filename: "image.jpg", Data: bytes.NewReader(data)},
 				tg.CaptionOptions{ThreadID: threadID}); err != nil {
@@ -333,7 +333,7 @@ func (h *Handlers) fetchCovers(ctx context.Context, rs []search.MediaResult) [][
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if data, ok := h.downloadImage(ctx, coverURL(rs[i])); ok {
+			if data, ok := h.media.fetch(ctx, coverURL(rs[i]), maxCoverBytes); ok {
 				out[i] = data
 			}
 		}(i)

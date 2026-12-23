@@ -41,7 +41,6 @@ func newSearchTestHandlers(t *testing.T, o Options) (*Handlers, <-chan telegramC
 	})
 	t.Cleanup(api.Close)
 	o.Telegram = newTestClient(t, api.URL)
-	o.HTTPClient = http.DefaultClient
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -50,7 +49,9 @@ func newSearchTestHandlers(t *testing.T, o Options) (*Handlers, <-chan telegramC
 	}
 	o.InlineCacheTime = 300
 	o.RequestTimeout = 2 * time.Second
-	return NewHandlers(o), calls
+	h := NewHandlers(o)
+	h.media = loopbackMedia()
+	return h, calls
 }
 
 func receiveTelegramCall(t *testing.T, calls <-chan telegramCall, method string) map[string]string {
