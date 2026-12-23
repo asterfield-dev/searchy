@@ -139,7 +139,8 @@ type job struct {
 	cancelNative context.CancelFunc
 	start        time.Time
 	target       int
-	ahead        bool // counted against the ahead limits, not the user limits
+	ahead        bool               // counted against the ahead limits, not the user limits
+	cancelGuess  context.CancelFunc // ends the calls made while it was a guess
 }
 
 type subscription struct {
@@ -541,8 +542,11 @@ func (e *Engine) startLocked(s *session, r search.PageRequest) bool {
 	}
 	s.fallback.failed = false
 	s.fallback.pending = false
-	// A session cut short by the cache budget stays incomplete for good.
-	s.failed = s.limited
+	// A session cut short by the cache budget stays incomplete for good, and so
+	// does the first page of a guess that got an incomplete answer.
+	if len(s.pages) > 0 {
+		s.failed = s.limited
+	}
 	s.job = j
 	e.jobs++
 	e.wg.Add(1)
@@ -757,7 +761,14 @@ func writePart(h hash.Hash, text string) {
 
 // foldQuery drops differences no source distinguishes: case and spacing.
 func foldQuery(query string) string {
-	return strings.ToLower(strings.Join(strings.Fields(query), " "))
+	words := strings.Fields(query)
+	for i, word := range words {
+		// Written in capitals these are operators, not words.
+		if word != "OR" && word != "NOT" && word != "AND" {
+			words[i] = strings.ToLower(word)
+		}
+	}
+	return strings.Join(words, " ")
 }
 
 func (e *Engine) requestKey(r search.PageRequest) [32]byte {

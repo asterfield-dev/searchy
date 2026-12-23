@@ -79,7 +79,7 @@ Inline pages contain up to `min(MAX_RESULTS, 24)` results, and one search can be
 scrolled through ten pages: 240 results by default. The pool is also bounded by
 `CACHE_SIZE`, which counts results of all sessions together. When it is full,
 the least recently used idle sessions are dropped, so a deep scroller can push
-out others. At the default `2048`, about eight sessions scrolled to the end fit;
+out others. At the default `4096`, about sixteen sessions scrolled to the end fit;
 a session scrolled only a few pages takes much less. DM/group search obtains at
 most `MAX_RESULTS` results in one grid.
 
@@ -99,6 +99,9 @@ neither does the SearXNG backend.
   time, eight prepared results sets, one new guess every second after a
   burst of twenty. They never take a slot from a real search and are evicted
   before any search somebody made.
+- A guess somebody asks for while it runs becomes an ordinary search with a full
+  time budget, and sources that failed for the guess are asked again. It keeps
+  its slot, so a few searches more than `SEARCH_MAX_CONCURRENT` can run then.
 - Any trouble at such a source switches guessing off for five minutes.
 - A newer query replaces guesses still running, and clearing the query stops
   them.
@@ -140,7 +143,7 @@ its paging, selection and vido behavior stay the same.
 | `REQUEST_TIMEOUT` | `8s` | Overall search budget including any fallback |
 | `SEARCH_MAX_CONCURRENT` | `8` | Concurrent native searches and simultaneous upstream HTTP requests |
 | `CACHE_TTL` | `5m` | In-memory result lifetime; a native session lives this long after its last cursor request |
-| `CACHE_SIZE` | `2048` | Native retained-result budget including frozen pages; legacy cache entries |
+| `CACHE_SIZE` | `4096` | Native retained-result budget including frozen pages; legacy cache entries |
 
 Handler work, vido-link preparation and Telegram's own media fetch add separate
 costs; the `inline` log line reports the parts searchy controls.

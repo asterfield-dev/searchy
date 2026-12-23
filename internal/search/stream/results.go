@@ -87,12 +87,14 @@ func (e *Engine) mergeLocked(s *session, query string, additions []search.MediaR
 	for e.used+delta > e.options.CacheSize {
 		victim := e.victimLocked(s, s.ahead)
 		if victim == nil {
-			n = max(0, n-(e.used+delta-e.options.CacheSize))
-			// A guess that found no room is topped up if it is ever requested.
-			if !s.ahead {
-				s.limited = true
-				s.failed = true
+			if s.ahead {
+				// A stump would later be served as the whole search.
+				e.removeLocked(s)
+				return
 			}
+			n = max(0, n-(e.used+delta-e.options.CacheSize))
+			s.limited = true
+			s.failed = true
 			break
 		}
 		e.removeLocked(victim)

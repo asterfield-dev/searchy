@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,12 +77,10 @@ func (e *Engine) SearchAhead(r search.PageRequest) {
 	}
 	e.ahead.owners[owner] = g
 	e.ahead.suggesting++
-	e.wg.Add(1)
 	go e.guess(ctx, g, owner, r)
 }
 
 func (e *Engine) guess(ctx context.Context, g *guess, owner [32]byte, r search.PageRequest) {
-	defer e.wg.Done()
 	defer g.cancel()
 	start := time.Now()
 	suggestions, err := e.options.Suggester.Suggest(ctx, r.Query, r.Language)
@@ -165,10 +164,10 @@ func (e *Engine) prepareLocked(r search.PageRequest) *session {
 	s := e.newSessionLocked(key, r)
 	s.ahead = true
 	e.ahead.sessions++
-	// The budgets leave a full request's worth of time after the longest guess:
-	// a user may ask for this search while it is still running.
-	ctx, cancel := context.WithTimeout(e.ctx, aheadTimeout+e.options.Timeout)
-	native, cancelNative := context.WithTimeout(ctx, aheadTimeout+e.options.NativeTimeout)
+	// Whoever asks for this search while it runs gets a budget of their own, see
+	// promoteLocked.
+	ctx, cancel := context.WithTimeout(e.ctx, aheadTimeout)
+	native, cancelNative := context.WithCancel(ctx)
 	s.job = &job{ctx: ctx, cancel: cancel, native: native, cancelNative: cancelNative, start: now, target: min(2*r.Limit, s.budget), ahead: true}
 	e.ahead.jobs++
 	e.wg.Add(1)
@@ -180,10 +179,26 @@ func (e *Engine) prepareLocked(r search.PageRequest) *session {
 // it is subject to the ordinary limits, and the remaining sources join in.
 func (e *Engine) promoteLocked(s *session) {
 	s.ahead = false
+	s.touched = time.Now()
 	e.ahead.sessions--
-	if s.job != nil {
-		s.job.ahead = false
-		s.job.start = time.Now()
+	// What failed for a guess gets its first request for the user.
+	for i := range s.states {
+		if state := &s.states[i]; state.failed {
+			state.failed, state.calls = false, 0
+			s.failed = s.limited
+		}
+	}
+	if j := s.job; j != nil {
+		j.ahead = false
+		j.start = time.Now()
+		// The request gets a full budget of its own; the guessed call keeps the
+		// old contexts and ends with them.
+		cancelGuess := j.cancel
+		j.cancelGuess = cancelGuess
+		var cancel context.CancelFunc
+		j.ctx, cancel = context.WithTimeout(e.ctx, e.options.Timeout)
+		j.native, j.cancelNative = context.WithTimeout(j.ctx, e.options.NativeTimeout)
+		j.cancel = func() { cancelGuess(); cancel() }
 		e.ahead.jobs--
 		e.jobs++
 	}
@@ -193,9 +208,12 @@ func (e *Engine) promoteLocked(s *session) {
 // abandonLocked stops a guess that no longer matches what the user types.
 // A finished one stays available until it is evicted.
 func (e *Engine) abandonLocked(s *session, keep []*session) {
-	for _, kept := range keep {
-		if s == kept {
-			return
+	if slices.Contains(keep, s) {
+		return
+	}
+	for _, g := range e.ahead.owners {
+		if slices.Contains(g.sessions, s) {
+			return // somebody else is typing towards it
 		}
 	}
 	if s.ahead && s.job != nil {
