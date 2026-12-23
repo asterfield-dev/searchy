@@ -80,6 +80,11 @@ private by design, and production-minded.
   `REQUEST_TIMEOUT=8s` including fallback, `SEARCH_MAX_CONCURRENT=8`, and
   `CACHE_TTL=5m`. Enforce bounded per-user and per-source work as well. Do not
   cache failed or degraded responses as complete healthy results for five minutes.
+  A page is degraded when a failed source left it short, not whenever a source
+  failed.
+- `SEARCH_AHEAD` guesses must never cost a real search anything: separate limits,
+  evicted first, only on sources that implement `search.AheadSource`, off for a
+  while after any trouble. Guessed text follows the same rules as query text.
 - Preserve operator `LANGUAGE`, per-user language, and `SAFE_SEARCH` in native
   adapters. Source markup can change; cover parsers with public saved fixtures
   and keep query-free source timing/error diagnostics.

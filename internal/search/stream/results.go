@@ -85,12 +85,14 @@ func (e *Engine) mergeLocked(s *session, query string, additions []search.MediaR
 	n := min(len(ordered), s.budget-s.count)
 	delta := n - len(s.pool)
 	for e.used+delta > e.options.CacheSize {
-		victim := e.victimLocked(s)
+		victim := e.victimLocked(s, s.ahead)
 		if victim == nil {
 			n = max(0, n-(e.used+delta-e.options.CacheSize))
-			s.limited = true
-			s.retry = true
-			s.degraded = true
+			// A guess that found no room is topped up if it is ever requested.
+			if !s.ahead {
+				s.limited = true
+				s.failed = true
+			}
 			break
 		}
 		e.removeLocked(victim)
@@ -112,6 +114,8 @@ func boundedResults(in []search.MediaResult, limit int) []search.MediaResult {
 		r.Caption = boundedString(r.Caption, 4096)
 		r.MediaURL = boundedURL(r.MediaURL)
 		r.ThumbURL = boundedURL(r.ThumbURL)
+		r.TileURL = boundedURL(r.TileURL)
+		r.OriginalURL = boundedURL(r.OriginalURL)
 		r.PageURL = boundedURL(r.PageURL)
 		r.Engine = boundedString(r.Engine, 128)
 		r.MIMEType = boundedString(r.MIMEType, 128)
@@ -120,6 +124,10 @@ func boundedResults(in []search.MediaResult, limit int) []search.MediaResult {
 			r.Engines[j] = boundedString(r.Engines[j], 128)
 		}
 		r.Positions = append([]int(nil), r.Positions[:min(32, len(r.Positions))]...)
+		// Providers send dimensions as arbitrary JSON numbers, and ranking
+		// multiplies them.
+		r.Width = min(max(r.Width, 0), 100000)
+		r.Height = min(max(r.Height, 0), 100000)
 	}
 	return out
 }
@@ -175,7 +183,10 @@ func mergeMetadata(dst *search.MediaResult, src search.MediaResult) {
 		dst.Author = src.Author
 	}
 	if dst.ThumbURL == "" {
-		dst.ThumbURL = src.ThumbURL
+		dst.ThumbURL, dst.TileURL = src.ThumbURL, src.TileURL
+	}
+	if dst.OriginalURL == "" {
+		dst.OriginalURL, dst.OriginalWidth, dst.OriginalHeight = src.OriginalURL, src.OriginalWidth, src.OriginalHeight
 	}
 	if dst.MediaURL == "" || src.Width > 0 && src.Height > 0 && src.Width*src.Height > dst.Width*dst.Height {
 		dst.MediaURL, dst.Width, dst.Height = src.MediaURL, src.Width, src.Height

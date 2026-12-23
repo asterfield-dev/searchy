@@ -92,7 +92,8 @@ func TestBingFixtureParsingAndExactOffsets(t *testing.T) {
 
 func TestBingVideoUsesJPEGCoverAndWatchPage(t *testing.T) {
 	body := []byte(`<div class="vrhdata" vrhm='{"murl":"https://www.youtube.com/watch?v=abc","vt":"Panda","du":"1:23"}'></div><img class="rms" data-src-hq="https://tse1.mm.bing.net/th?id=OVP.abc&amp;pid=2.1">`)
-	results, _, _, degraded, err := parseBing(body, search.CatVideo, "Bing videos", 0)
+	page, err := parseBing(body, search.CatVideo, "Bing videos", 1)
+	results, degraded := page.Results, page.Degraded
 	if err != nil || degraded || len(results) != 1 || results[0].PageURL != "https://www.youtube.com/watch?v=abc" || results[0].DurationSec != 83 || results[0].ThumbURL != "https://tse1.mm.bing.net/th?id=OVP.abc&pid=2.1" {
 		t.Fatalf("results=%+v degraded=%v err=%v", results, degraded, err)
 	}
@@ -228,6 +229,9 @@ func TestAllLocalesAndSafeSearchParameters(t *testing.T) {
 		t.Fatal(got)
 	}
 	if got := resolveLocale("fr-CA"); got.market != "fr-CA" || got.duck != "ca-fr" {
+		t.Fatal(got)
+	}
+	if got := resolveLocale("en-GB"); got.market != "en-GB" || got.duck != "uk-en" {
 		t.Fatal(got)
 	}
 	if got := resolveLocale("all"); got.market != "" || got.duck != "wt-wt" {
@@ -676,9 +680,7 @@ func TestDuckChallengePausesOnlyThatCategory(t *testing.T) {
 		t.Fatalf("videos paused with images: err=%v calls=%d", err, videoCalls.Load())
 	}
 	duck := images.(*duckSource)
-	duck.mu.Lock()
-	duck.pausedUntil = time.Now().Add(-time.Second)
-	duck.mu.Unlock()
+	duck.pause.until = time.Now().Add(-time.Second)
 	if _, err := images.SearchSource(context.Background(), request); !errors.Is(err, search.ErrSourcePaused) || imageCalls.Load() != 2 {
 		t.Fatalf("expired pause did not retry: err=%v calls=%d", err, imageCalls.Load())
 	}

@@ -101,11 +101,36 @@ func TestWaitAllWaitsForBoundedCompletePool(t *testing.T) {
 	if out.err != nil || len(out.page.Results) != 50 || out.page.NextOffset != "" {
 		t.Fatalf("complete grid: %+v %v", out.page, out.err)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.jobs != 0 || len(e.leases) != 0 {
-		t.Fatal("completed grid retained jobs or owner leases")
+	eventually(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.jobs == 0 && len(e.leases) == 0
+	})
+}
+
+func TestFullGridStopsWaitingAtQualityWindow(t *testing.T) {
+	ended := make(chan struct{}, 1)
+	e := newEngine(t, Options{MaxResults: 50, Sources: []search.Source{
+		constantSource("fast", media(0, 60)),
+		sourceFunc("stuck", func(ctx context.Context, _ search.SourceRequest) (search.SourcePage, error) {
+			<-ctx.Done()
+			ended <- struct{}{}
+			return search.SourcePage{}, ctx.Err()
+		}),
+	}})
+	r := request()
+	r.WaitAll, r.Limit = true, 50
+	start := time.Now()
+	p, err := e.SearchPage(context.Background(), r)
+	elapsed := time.Since(start)
+	if err != nil || len(p.Results) != 50 || p.Degraded || p.NextOffset != "" {
+		t.Fatalf("full grid: %d results degraded=%v, %v", len(p.Results), p.Degraded, err)
 	}
+	if elapsed < 20*time.Millisecond || elapsed > 300*time.Millisecond {
+		t.Fatalf("full grid took %v, expected the quality window", elapsed)
+	}
+	// Nothing can use the late results, so the slow source is let go at once.
+	receive(t, ended)
 }
 
 func TestRepeatedCursorAndTenPageBounds(t *testing.T) {

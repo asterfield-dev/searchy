@@ -63,6 +63,13 @@ type MediaResult struct {
 	// cells, where a full thumbnail only costs download time. Empty means the
 	// source has no lighter variant: use Tile().
 	TileURL string
+	// OriginalURL is a full-size JPEG that nobody has checked yet, with the
+	// size its source claims. About one in ten does not load, and Telegram sends
+	// nothing at all then, so MediaURL holds something reliable until a
+	// PhotoChecker has seen the original. Empty when MediaURL is already the best.
+	OriginalURL    string
+	OriginalWidth  int
+	OriginalHeight int
 	// PageURL is the human-facing page (watch/source page). Used as the message
 	// body for video results and as the target of the "Download" handoff button.
 	PageURL string
