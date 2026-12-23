@@ -182,11 +182,19 @@ func (e *Engine) promoteLocked(s *session) {
 	s.touched = time.Now()
 	e.ahead.sessions--
 	// What failed for a guess gets its first request for the user.
+	// The same goes for a source that was switched off: it may be back.
+	retried, partial := false, s.limited
 	for i := range s.states {
-		if state := &s.states[i]; state.failed {
-			state.failed, state.calls = false, 0
-			s.failed = s.limited
+		state := &s.states[i]
+		partial = partial || state.partial
+		if state.failed || state.paused {
+			retried = retried || state.failed
+			state.done = state.done && !state.paused
+			state.failed, state.paused, state.calls = false, false, 0
 		}
+	}
+	if retried {
+		s.failed = partial
 	}
 	if j := s.job; j != nil {
 		j.ahead = false

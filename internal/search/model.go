@@ -70,6 +70,9 @@ type MediaResult struct {
 	OriginalURL    string
 	OriginalWidth  int
 	OriginalHeight int
+	// Explicit means the provider marked the picture as such. The mark is part of
+	// a thumb's address and would be lost with it.
+	Explicit bool
 	// PageURL is the human-facing page (watch/source page). Used as the message
 	// body for video results and as the target of the "Download" handoff button.
 	PageURL string

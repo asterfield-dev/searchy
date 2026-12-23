@@ -85,7 +85,12 @@ func bingThumbnail(u *url.URL) bool {
 const explicitHost = ".explicit.bing.net"
 
 func explicitPhoto(r search.MediaResult) bool {
-	for _, raw := range []string{r.ThumbURL, r.MediaURL} {
+	return r.Explicit || explicitURL(r.ThumbURL, r.MediaURL)
+}
+
+// explicitURL looks at addresses as the provider sent them, usable or not.
+func explicitURL(raws ...string) bool {
+	for _, raw := range raws {
 		if u, err := url.Parse(raw); err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), explicitHost) {
 			return true
 		}
@@ -189,7 +194,12 @@ func canonicalURL(raw string) string {
 		u.Host = u.Hostname()
 	}
 	u.Fragment = ""
-	q := u.Query()
+	// Parsing drops the parts it cannot read, and two pictures would share an
+	// identity. Such a query stays as it is.
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return u.String()
+	}
 	for key := range q {
 		if strings.HasPrefix(strings.ToLower(key), "utm_") || key == "fbclid" || key == "gclid" {
 			q.Del(key)
@@ -265,6 +275,7 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 	// Providers quote some addresses with raw spaces, such as the search pages
 	// of photo stocks. They are valid once encoded.
 	page = strings.ReplaceAll(page, " ", "%20")
+	explicit := explicitURL(thumb, original)
 	originalPhoto := ""
 	if category == search.CatImage {
 		if photoGeometry(width, height) {
@@ -337,6 +348,7 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 		Engine: engine, Engines: []string{engine}, SourceOrder: max(order, 0),
 		Width: max(width, 0), Height: max(height, 0), Pool: search.PoolCore,
 		OriginalURL: unchecked.OriginalURL, OriginalWidth: unchecked.OriginalWidth, OriginalHeight: unchecked.OriginalHeight,
+		Explicit: explicit,
 	}, true
 }
 

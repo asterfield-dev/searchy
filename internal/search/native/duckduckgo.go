@@ -338,6 +338,7 @@ func (item duckRecord) result(category search.Category, engine string, order int
 	}
 	r, ok := mediaResult(category, engine, html.UnescapeString(item.Title), media, thumb, page, order, int(item.Width), int(item.Height))
 	r.DurationSec = duration(item.Duration)
+	r.Explicit = r.Explicit || explicitURL(item.Thumbnail, item.Images.Small, item.Images.Medium, item.Images.Large)
 	return r, ok
 }
 

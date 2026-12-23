@@ -255,6 +255,17 @@ func TestWikimediaFixtureOrderingContinuationAndErrors(t *testing.T) {
 	}
 }
 
+// Telegram takes photos up to 5 MB by URL, not 5 MiB.
+func TestWikimediaSendsThePreviewOfAPhotoOverTheLimit(t *testing.T) {
+	for size, want := range map[int]string{maxPhotoBytes: "https://upload.wikimedia.org/a.jpg", maxPhotoBytes + 1: "https://upload.wikimedia.org/1280px-a.jpg"} {
+		body := fmt.Sprintf(`{"query":{"pages":{"1":{"title":"File:a.jpg","index":1,"imageinfo":[{"url":"https://upload.wikimedia.org/a.jpg","thumburl":"https://upload.wikimedia.org/1280px-a.jpg","descriptionurl":"https://commons.wikimedia.org/wiki/File:a.jpg","mime":"image/jpeg","thumbmime":"image/jpeg","size":%d,"width":3000,"height":2000,"thumbwidth":1280,"thumbheight":853}]}}}}`, size)
+		page, err := parseWikimedia([]byte(body), "Wikimedia", 0)
+		if err != nil || len(page.Results) != 1 || page.Results[0].MediaURL != want {
+			t.Errorf("%d bytes: %+v, %v", size, page.Results, err)
+		}
+	}
+}
+
 func TestWikimediaRejectsDocumentJPEGPreviewsAndUnrelatedTitles(t *testing.T) {
 	types := []struct{ title, mime, mediaType, original string }{
 		{"The lake regions of Central Africa.pdf", "application/pdf", "OFFICE", "book.pdf"},

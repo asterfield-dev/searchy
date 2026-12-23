@@ -59,6 +59,8 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 - A source that refuses requests is paused: Bing for 30 seconds, Wikimedia for a
   minute, DuckDuckGo for ten. If all of them are paused, the search says so
   instead of showing "nothing found".
+- Pictures and videos that Bing marks as explicit are shown only with
+  `SAFE_SEARCH=0`. Bing sends some of them even for a moderate search.
 - Vido links of one inline page are created in one database commit instead of one
   per video, 7 to 12 ms instead of 71 to 84 in a local test.
 - Connections to the sources stay open for ten minutes instead of 90 seconds, so
@@ -72,6 +74,10 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 ### Fixed
 
 - Every Bing video page after the first failed, and paging skipped some results.
+- Two pictures whose addresses differ only in a query with semicolons counted as
+  one.
+- Wikimedia photos between 5 MB and 5 MiB were sent in full size, which is over
+  Telegram's limit. They now arrive as the 1280 pixel version.
 - Fast typing could leave the picker empty: an older keystroke processed last, or
   a last scroll of the previous list, cancelled the newer search.
 - Of two messages sent to the bot in a row, the first got no reply at all. It now

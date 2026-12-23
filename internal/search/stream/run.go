@@ -72,7 +72,8 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 		case <-qualityC:
 			qualityC = nil
 			e.mu.Lock()
-			if j.cancelGuess != nil {
+			// The tick may still be that of the guess's own window.
+			if j.cancelGuess != nil && time.Since(j.start) >= e.options.FirstPageWait {
 				j.cancelGuess() // a hung guess is asked again on the request's terms
 			}
 			e.notifyLocked()
@@ -250,8 +251,14 @@ func (e *Engine) callFallback(s *session, j *job, query, language string, cats [
 
 func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, next string, results []search.MediaResult, degraded bool, err error, category search.Category) {
 	if errors.Is(err, search.ErrSourcePaused) {
-		state.done = true
 		s.paused = true
+		if len(state.seen) == 0 {
+			state.done, state.paused = true, true
+			return
+		}
+		// It has more results and comes back soon, so a later page asks again.
+		state.failed, s.failed = true, true
+		state.done = state.calls >= maxPages
 		return
 	}
 	if err != nil {
@@ -293,6 +300,7 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 	}
 	if degraded {
 		s.failed = true
+		state.partial = true
 	}
 	filtered := results[:0]
 	for _, r := range results {

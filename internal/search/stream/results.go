@@ -10,7 +10,7 @@ import (
 )
 
 func resultKeys(r search.MediaResult) [][32]byte {
-	keys := make([][32]byte, 0, 2)
+	keys := make([][32]byte, 0, 3)
 	if r.ID != "" {
 		keys = append(keys, sha256.Sum256([]byte("id/"+string(r.Category)+"/"+r.ID)))
 	}
@@ -28,7 +28,29 @@ func resultKeys(r search.MediaResult) [][32]byte {
 		}
 		keys = append(keys, sha256.Sum256([]byte("url/"+string(r.Category)+"/"+raw)))
 	}
+	// MediaURL changes once an original is checked; the preview stays, and the
+	// fallback knows the picture by nothing else.
+	if id := previewID(r.ThumbURL); id != "" && r.Category == search.CatImage {
+		keys = append(keys, sha256.Sum256([]byte("preview/"+id)))
+	}
 	return keys
+}
+
+// previewID returns Bing's name for a picture. The host and the parameters
+// around it differ from one answer to the next.
+func previewID(thumb string) string {
+	u, err := url.Parse(thumb)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, ".mm.bing.net") && !strings.HasSuffix(host, ".explicit.bing.net") {
+		return ""
+	}
+	if id, ok := strings.CutPrefix(u.Path, "/th/id/"); ok {
+		return id
+	}
+	return u.Query().Get("id")
 }
 
 func overlaps(keys [][32]byte, seen map[[32]byte]struct{}) bool {
@@ -46,6 +68,10 @@ func (e *Engine) mergeLocked(s *session, query string, additions []search.MediaR
 		for _, r := range batch {
 			keys := resultKeys(r)
 			if len(keys) == 0 || overlaps(keys, s.delivered) {
+				continue
+			}
+			// The picture is here already, with a preview that works.
+			if _, refused := s.refused[r.MediaURL]; refused {
 				continue
 			}
 			all = append(all, r)

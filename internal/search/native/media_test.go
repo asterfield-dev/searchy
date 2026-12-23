@@ -138,3 +138,23 @@ func TestRankNormalizesRawLegacyVideoIDsBeforeDeduplication(t *testing.T) {
 		}
 	}
 }
+
+// Go drops query parameters with a semicolon, so these two addresses share an
+// identity, and one card gets the other's original.
+func TestOddQueriesKeepTheirIdentity(t *testing.T) {
+	build := func(n int, width, height int) search.MediaResult {
+		r, ok := mediaResult(search.CatImage, "Bing images", fmt.Sprint("panda ", n), fmt.Sprintf("https://a.example.com/get.jpg?id=%d;v=1", n),
+			fmt.Sprintf("https://ts1.mm.bing.net/th?id=OIP.%d&pid=15.1", n), fmt.Sprintf("https://pages.example.com/%d", n), n, width, height)
+		if !ok {
+			t.Fatal("fixture rejected")
+		}
+		return r
+	}
+	ranked := Rank("panda", []search.MediaResult{build(1, 400, 300), build(2, 3000, 2000)}, 5)
+	for _, r := range ranked {
+		t.Log(r.PageURL, r.MediaURL, r.OriginalURL)
+	}
+	if len(ranked) != 2 {
+		t.Fatalf("%d results for 2 pictures", len(ranked))
+	}
+}

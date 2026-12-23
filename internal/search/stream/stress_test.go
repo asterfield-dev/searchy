@@ -106,6 +106,9 @@ func stress(t *testing.T, seed int64) {
 			if x > 92 {
 				return search.SourcePage{}, errors.New("boom")
 			}
+			if x == 88 {
+				return search.SourcePage{}, search.ErrSourcePaused
+			}
 			if x > 88 {
 				return search.SourcePage{}, nil
 			}

@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"strings"
 	"testing"
 
@@ -154,5 +155,45 @@ func TestRankSeesTheOriginalBehindAPreview(t *testing.T) {
 	large.OriginalURL, large.OriginalWidth, large.OriginalHeight = "https://b.example/original.jpg", 3000, 1900
 	if got := Rank("blue whale", []search.MediaResult{small, large}, 2); len(got) != 2 || got[0].ID != "large" {
 		t.Fatalf("a full-size picture must win over an equal small one: %+v", got)
+	}
+}
+
+func attribute(name string, record map[string]any) string {
+	b, _ := json.Marshal(record)
+	return `<div ` + name + `="` + html.EscapeString(string(b)) + `"></div>`
+}
+
+// Bing names the picture explicit by the host of its thumb. The cover of a video
+// is rebuilt on another host, and the mark is gone before anybody looks.
+func TestExplicitVideoCoversFollowSafeSearch(t *testing.T) {
+	const thumb = "https://ts4.explicit.bing.net/th?id=OVP.x&pid=15.1"
+	for name, markup := range map[string]string{
+		"first page":   attribute("vrhm", map[string]any{"murl": "https://videos.example.com/1", "vt": "Panda", "turl": thumb, "thid": "OVP.x"}),
+		"continuation": attribute("mmeta", map[string]any{"murl": "https://videos.example.com/1", "turl": thumb}),
+		"markup only": attribute("vrhm", map[string]any{"murl": "https://videos.example.com/1", "vt": "Panda", "thid": "OVP.x"}) +
+			`<img src="https://th.explicit.bing.net/th/id/OVP.x?w=302&amp;pid=2.1">`,
+	} {
+		for safe, want := range []int{1, 0, 0} {
+			page, err := sourceFor(t, fixtureSources(t, safe, answer(200, markup)), "Bing videos").SearchSource(context.Background(), search.SourceRequest{Query: "panda"})
+			if err != nil || len(page.Results) != want {
+				t.Errorf("%s, safe=%d: %d results, want %d, err=%v", name, safe, len(page.Results), want, err)
+			}
+		}
+	}
+}
+
+// A marked thumb that cannot be sent itself is replaced by the original, which
+// carries no mark.
+func TestUnusableExplicitThumbStillMarksThePicture(t *testing.T) {
+	const thumb = "http://ts4.explicit.bing.net/th?id=OIP.x&pid=15.1"
+	markup := strings.ReplaceAll(card("https://a.example.com/x.jpg", "", "AB", 874, 550), "https://ts1.mm.bing.net", "http://ts4.explicit.bing.net")
+	for safe := 1; safe <= 2; safe++ {
+		page, err := sourceFor(t, fixtureSources(t, safe, answer(200, markup)), "Bing images").SearchSource(context.Background(), search.SourceRequest{Query: "panda"})
+		if err != nil || len(page.Results) != 0 {
+			t.Errorf("Bing safe=%d: %d results, err=%v", safe, len(page.Results), err)
+		}
+		if got := len(duckImage(t, safe, "https://a.example.com/x.jpg", thumb, 874, 550).Results); got != 0 {
+			t.Errorf("DuckDuckGo safe=%d: %d results", safe, got)
+		}
 	}
 }

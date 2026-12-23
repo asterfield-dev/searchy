@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -161,5 +162,63 @@ func TestGuardBoundsResponseHeaders(t *testing.T) {
 	defer server.Close()
 	if fetches(t, NewGuarded(anyURL, netip.Addr.IsLoopback), server.URL) {
 		t.Error("128 KiB of headers were accepted")
+	}
+}
+
+// Whatever PublicURL accepts, the transport has to dial a DNS name on 443.
+func FuzzPublicURLNamesAHost(f *testing.F) {
+	for _, raw := range []string{"https://example.com/a", "https://0x7f.1/", "https://example.com:443/", "https://[::1]/", "https://1.2.3.4.nip.io/", "https://a.b%2ec/", "https://xn--e1afmkfd.xn--p1ai/", "https://a.com:0443/"} {
+		f.Add(raw)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		if !PublicURL(raw) {
+			return
+		}
+		dialed := ""
+		tr := &http.Transport{DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			dialed = address
+			return nil, net.ErrClosed
+		}}
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			return
+		}
+		_, _ = tr.RoundTrip(req)
+		if dialed == "" {
+			return
+		}
+		host, port, err := net.SplitHostPort(dialed)
+		if err != nil || port != "443" {
+			t.Fatalf("%q dials %q", raw, dialed)
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			t.Fatalf("%q dials the address %q", raw, dialed)
+		}
+		if u, _ := url.Parse(raw); u.Hostname() == "" {
+			t.Fatal(raw)
+		}
+	})
+}
+
+// The IANA special-purpose registries, checked against the list in the code.
+func TestSpecialPurposeRanges(t *testing.T) {
+	for _, cidr := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "224.0.0.0/4",
+		"::1/128", "::/128", "::ffff:0:0/96", "64:ff9b:1::/48", "100::/64", "100:0:0:1::/64", "2001::/32", "2001:2::/48", "2001:db8::/32", "2001:10::/28", "2001:20::/28", "2002::/16", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "ff00::/8", "fec0::/10",
+		"64:ff9b::10.0.0.0/104", "64:ff9b::127.0.0.0/104", "64:ff9b::169.254.0.0/112", "64:ff9b::192.168.0.0/112", "::ffff:0:10.0.0.0/112", "::10.0.0.0/104",
+	} {
+		p := netip.MustParsePrefix(cidr)
+		first := p.Masked().Addr()
+		last := first.AsSlice()
+		for bit := p.Bits(); bit < len(last)*8; bit++ {
+			last[bit/8] |= 1 << (7 - bit%8)
+		}
+		end, _ := netip.AddrFromSlice(last)
+		if cidr == "::ffff:0:0/96" {
+			continue // means the IPv4 address inside
+		}
+		if PublicAddr(first) || PublicAddr(end) {
+			t.Errorf("%s: %s %v, %s %v", cidr, first, PublicAddr(first), end, PublicAddr(end))
+		}
 	}
 }

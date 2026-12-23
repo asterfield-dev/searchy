@@ -147,10 +147,10 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 		if image.MIME != "" && image.MIME != "image/jpeg" {
 			original = ""
 		}
-		if thumb == "" && image.Size <= 5<<20 {
+		if thumb == "" && image.Size <= maxPhotoBytes {
 			thumb = original
 		}
-		if image.Size > 5<<20 && (photoURL(thumb) == "" || canonicalURL(thumb) == canonicalURL(image.URL)) {
+		if image.Size > maxPhotoBytes && (photoURL(thumb) == "" || canonicalURL(thumb) == canonicalURL(image.URL)) {
 			continue
 		}
 		if original == "" && thumb == "" {
@@ -160,7 +160,7 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 		if !ok {
 			continue
 		}
-		if image.Size > 5<<20 && r.MediaURL == original {
+		if image.Size > maxPhotoBytes && r.MediaURL == original {
 			r.MediaURL = r.ThumbURL
 		}
 		if r.MediaURL != original {

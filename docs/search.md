@@ -159,6 +159,12 @@ whoever failed, and so is a page sent while slow sources are still running,
 because their results go to later pages. A degraded search is not reused; the
 next one starts over.
 
+A source on a pause does not count as failed while another one answers for its
+category: a pause lasts minutes, and all pages until then would be degraded. It
+does count when every source of a requested category is paused, and when it stops
+in the middle of a search, because it has more results and the next page asks
+again.
+
 A source that starts failing, or recovers, is logged once with a fixed reason
 such as `timeout` or `http_403`. Routine calls are logged at debug level.
 
@@ -196,7 +202,7 @@ if that fails. Reliability therefore decides which URL is sent:
   picture would arrive with a black lower part.
 - A DuckDuckGo image without a Bing preview still sends its JPEG original
   unchecked, or another JPEG preview if the original's sides are not allowed.
-- Wikimedia is a reliable host. It sends the original up to 5 MiB and its
+- Wikimedia is a reliable host. It sends the original up to 5 MB and its
   1280-pixel thumb above that.
 
 `NewPhotoChecker` (`photo_check.go`) reads a JPEG only up to its size, at most
@@ -209,6 +215,12 @@ redirects and sends no cookies. The addresses come from the open web, so its HTT
 client must refuse to connect to private networks; the checker looks only at the
 form of a URL.
 
+An accepted original replaces the preview only if it is larger and has the
+announced shape: some sites answer with a pixel or a "no hotlinking" picture and
+status 200. The preview still identifies the picture afterwards, so the same one
+from another source is recognized. A refused address does not come back with
+another source's result.
+
 `TileURL` is a lighter copy of the thumb for picker tiles: 320 pixels wide from
 Bing, 330 from Wikimedia, `mqdefault` for 16:9 YouTube covers. It is empty where
 no lighter copy is certain to exist.
@@ -216,7 +228,9 @@ no lighter copy is certain to exist.
 Bing serves the thumbs of pictures it marks as explicit from
 `*.explicit.bing.net`, sometimes even for moderate searches. Native sources keep
 them only with `SAFE_SEARCH=0`. The SearXNG fallback does not know that setting
-and always drops them; otherwise it uses the same normalization.
+and always drops them; otherwise it uses the same normalization. The mark is part
+of an address that may be rewritten or dropped, so the parsers copy it to
+`MediaResult.Explicit`.
 
 The laboratory HTML server in `searchy-lab` fetches, decodes, resizes and
 re-encodes thumbnails as JPEG through its local `/media/` endpoint. A browser can

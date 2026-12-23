@@ -249,3 +249,20 @@ func TestOnlyBingSearchesAhead(t *testing.T) {
 		}
 	}
 }
+
+// Bing's own offset points behind all cards of a page. The cards above the page
+// limit are then on no page at all.
+func TestCardsAboveThePageLimitAreNotSkipped(t *testing.T) {
+	var body strings.Builder
+	body.WriteString(`<div data-nextUrl="/images/async?q=x&amp;first=61&amp;count=35">`)
+	for i := range 60 {
+		body.WriteString(bingImage(i))
+	}
+	page, err := parseBing([]byte(body.String()), search.CatImage, "Bing images", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprint(len(page.Results) + 1); page.NextCursor != want {
+		t.Fatalf("%d of 60 cards returned, the next page starts at %s", len(page.Results), page.NextCursor)
+	}
+}

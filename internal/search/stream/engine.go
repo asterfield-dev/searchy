@@ -66,6 +66,7 @@ type Engine struct {
 	jobs        int
 	fallbacks   int
 	photoChecks int
+	photoQueue  []*session // found no free slot for a photo check
 	ahead       aheadState
 	reported    map[string]string // last logged state per source
 	owners      map[[32]byte]map[*subscription]struct{}
@@ -95,6 +96,8 @@ type continuation struct {
 	done    bool
 	failed  bool
 	pending bool
+	paused  bool // switched off when asked, and never answered before
+	partial bool // an answer was incomplete
 }
 
 type frozenPage struct {
@@ -116,6 +119,8 @@ type session struct {
 	delivered map[[32]byte]struct{}
 	count     int
 	checked   map[string]struct{} // results whose original was or is being checked
+	refused   map[string]struct{} // originals that did not pass
+	queued    bool                // waits in photoQueue
 	limit     int
 	waitAll   bool
 	budget    int
@@ -434,7 +439,7 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			// Degraded means a failed source left this page short. A full page is
 			// complete whoever failed, and so is a page sent while slow sources are
 			// still running: their results go to later pages.
-			f := frozenPage{results: cloneResults(s.pool[:n]), degraded: s.failed && !covered}
+			f := frozenPage{results: cloneResults(s.pool[:n]), degraded: (s.failed || e.silentLocked(s, r)) && !covered}
 			s.thin = s.thin || !covered
 			// A small frozen slice must not pin an entire old lookahead array.
 			s.pool = cloneResults(s.pool[n:])
@@ -518,9 +523,29 @@ func (e *Engine) coveredLocked(s *session, r search.PageRequest) bool {
 	return true
 }
 
+// silentLocked reports whether all sources of a requested category are switched
+// off. Nobody answered for it then, and a page without it is not complete.
+func (e *Engine) silentLocked(s *session, r search.PageRequest) bool {
+	for _, cat := range r.Categories {
+		paused, asked := 0, 0
+		for i, src := range e.sources {
+			if src.category == cat {
+				asked++
+				if s.states[i].paused {
+					paused++
+				}
+			}
+		}
+		if paused > 0 && paused == asked {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) newSessionLocked(key [32]byte, r search.PageRequest) *session {
 	now := time.Now()
-	s := &session{key: key, created: now, touched: now, states: make([]continuation, len(e.sources)), delivered: make(map[[32]byte]struct{}), leases: make(map[[32]byte]struct{}), checked: make(map[string]struct{}), limit: r.Limit, waitAll: r.WaitAll, budget: e.options.MaxResults}
+	s := &session{key: key, created: now, touched: now, states: make([]continuation, len(e.sources)), delivered: make(map[[32]byte]struct{}), leases: make(map[[32]byte]struct{}), checked: make(map[string]struct{}), refused: make(map[string]struct{}), limit: r.Limit, waitAll: r.WaitAll, budget: e.options.MaxResults}
 	if _, err := rand.Read(s.id[:]); err != nil {
 		panic("stream: secure random unavailable")
 	}

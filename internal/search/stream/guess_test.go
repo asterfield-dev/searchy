@@ -188,3 +188,101 @@ func TestRevokingSharedGuessKeepsItForOtherUser(t *testing.T) {
 		t.Fatalf("user 1 lost the guess when user 0 cleared the query: ahead=%v, %v", p.Ahead, err)
 	}
 }
+
+// A guess met a paused image source. The pause is over when the user asks.
+func TestPauseMetByAGuessDoesNotOutliveIt(t *testing.T) {
+	var calls atomic.Int32
+	images := tolerantSource(func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+		if calls.Add(1) == 1 {
+			return search.SourcePage{}, search.ErrSourcePaused
+		}
+		return search.SourcePage{Results: media(0, 35)}, nil
+	})
+	videos := tolerantSource(func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+		out := media(100, 35)
+		for i := range out {
+			out[i].Category = search.CatVideo
+		}
+		return search.SourcePage{Results: out}, nil
+	})
+	videos.cat = search.CatVideo
+	e := newEngine(t, Options{Suggester: suggests("blue whale"), Sources: []search.Source{images, videos}})
+	typing, full := typed("blue w"), typed("blue whale")
+	typing.Categories, full.Categories = nil, nil
+	e.SearchAhead(typing)
+	eventually(t, e.guessesReady(1))
+	p, err := e.SearchPage(context.Background(), full)
+	n := 0
+	for _, r := range p.Results {
+		if r.Category == search.CatImage {
+			n++
+		}
+	}
+	if err != nil || n == 0 {
+		t.Fatalf("%d images, image source asked %d times, degraded=%v, %v", n, calls.Load(), p.Degraded, err)
+	}
+}
+
+// The window of a guess ends at the moment somebody asks for it. The guessed
+// call then has the request's own window ahead of it and must go on.
+func TestWindowOfAGuessDoesNotCancelThePromotedCall(t *testing.T) {
+	cancelled := make(chan struct{}, 1)
+	src := tolerantSource(func(ctx context.Context, _ search.SourceRequest) (search.SourcePage, error) {
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return search.SourcePage{}, ctx.Err()
+	})
+	const window = 300 * time.Millisecond
+	e := newEngine(t, Options{FirstPageWait: window, NativeTimeout: 2 * time.Second, Timeout: 3 * time.Second, Suggester: suggests("blue whale"), Sources: []search.Source{src}})
+	e.SearchAhead(typed("blue w"))
+	var s *session
+	eventually(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, s = range e.byID {
+		}
+		return s != nil && e.ahead.calls == 1
+	})
+	e.mu.Lock()
+	time.Sleep(window + 50*time.Millisecond) // the timer fires while the request holds the lock
+	promoted := time.Now()
+	e.promoteLocked(s)
+	e.mu.Unlock()
+	select {
+	case <-cancelled:
+		if waited := time.Since(promoted); waited < window/2 {
+			t.Fatalf("the guessed call was cancelled %v after the request came, not after %v", waited, window)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("never cancelled")
+	}
+}
+
+// Videos came back incomplete for the guess and images failed. Asking for the
+// images again must not forget that the videos are incomplete.
+func TestRetryOfOneSourceKeepsTheOtherIncomplete(t *testing.T) {
+	var calls atomic.Int32
+	images := tolerantSource(func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+		if calls.Add(1) == 1 {
+			return search.SourcePage{}, fmt.Errorf("HTTP 500")
+		}
+		return search.SourcePage{Results: media(0, 12)}, nil
+	})
+	videos := tolerantSource(func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+		out := media(100, 3)
+		for i := range out {
+			out[i].Category = search.CatVideo
+		}
+		return search.SourcePage{Results: out, Degraded: true}, nil
+	})
+	videos.cat = search.CatVideo
+	e := newEngine(t, Options{Suggester: suggests("blue whale"), Sources: []search.Source{images, videos}})
+	typing, full := typed("blue w"), typed("blue whale")
+	typing.Categories, full.Categories = nil, nil
+	e.SearchAhead(typing)
+	eventually(t, e.guessesReady(1))
+	p, err := e.SearchPage(context.Background(), full)
+	if err != nil || len(p.Results) != 15 || !p.Degraded {
+		t.Fatalf("%d results, degraded=%v, %v", len(p.Results), p.Degraded, err)
+	}
+}

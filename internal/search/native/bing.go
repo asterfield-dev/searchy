@@ -118,10 +118,16 @@ func parseBing(body []byte, category search.Category, engine string, first int) 
 		}
 		return search.SourcePage{}, errResponse
 	}
-	page := search.SourcePage{Results: make([]search.MediaResult, 0, min(pageSize, len(cards)))}
+	limit := pageSize
+	if category == search.CatVideo {
+		// The first page has 50 cards for 30 positions, so it cannot be continued
+		// from its middle: what is cut here is on no other page.
+		limit = 4 * pageSize
+	}
+	page := search.SourcePage{Results: make([]search.MediaResult, 0, min(limit, len(cards)))}
 	consumed, decoded := 0, 0
 	for i, card := range cards {
-		if len(page.Results) == pageSize {
+		if len(page.Results) == limit {
 			break
 		}
 		consumed++
@@ -220,6 +226,8 @@ func bingNext(body []byte, category search.Category, first, consumed, cards int)
 		if _, end, ok := videoRange(body); ok {
 			return end + 2 // the range is zero-based, positions are one-based
 		}
+	} else if consumed < cards {
+		return first + consumed // the stated offset lies behind the cards left over
 	} else if match := bingImageNext.FindSubmatch(body); match != nil {
 		next, _ := strconv.Atoi(string(match[1]))
 		return next
@@ -272,6 +280,7 @@ func (r bingRecord) video(engine string, order int, markup []byte) (search.Media
 		id = u.Query().Get("id")
 	}
 	thumb := r.Thumb
+	explicit := explicitURL(thumb) || bytes.Contains(markup, []byte(explicitHost+"/"))
 	if id != "" && len(id) < 256 {
 		thumb = "https://tse1.mm.bing.net/th?" + url.Values{"id": {id}, "pid": {"2.1"}}.Encode()
 	}
@@ -292,6 +301,7 @@ func (r bingRecord) video(engine string, order int, markup []byte) (search.Media
 	}
 	result, ok := mediaResult(search.CatVideo, engine, title, r.Media, thumb, page, order, int(r.Width), int(r.Height))
 	result.DurationSec = duration(length)
+	result.Explicit = result.Explicit || explicit
 	return result, ok
 }
 

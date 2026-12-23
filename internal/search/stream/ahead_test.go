@@ -156,7 +156,7 @@ func TestFailedGuessIsRetriedForTheUserAndPausesGuessing(t *testing.T) {
 		return search.SourcePage{Results: media(0, 35)}, nil
 	})
 	var asked atomic.Int32
-	e := newEngine(t, Options{Sources: []search.Source{fast}, Suggester: fakeSuggester(func(context.Context, string, string) ([]string, error) {
+	e := newEngine(t, Options{FirstPageWait: time.Second, Sources: []search.Source{fast}, Suggester: fakeSuggester(func(context.Context, string, string) ([]string, error) {
 		asked.Add(1)
 		return []string{"blue whale"}, nil
 	})})

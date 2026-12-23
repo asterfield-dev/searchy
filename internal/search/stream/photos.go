@@ -31,6 +31,10 @@ func (e *Engine) checkPhotosLocked(s *session) {
 	}
 	for _, r := range s.pool[:min(count, len(s.pool))] {
 		if *used >= slots {
+			if !s.queued {
+				s.queued = true
+				e.photoQueue = append(e.photoQueue, s)
+			}
 			return
 		}
 		if _, done := s.checked[r.ID]; done || r.OriginalURL == "" || r.ID == "" {
@@ -49,11 +53,19 @@ func (e *Engine) checkPhoto(s *session, id, original string, used *int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	*used--
+	if !ok {
+		s.refused[original] = struct{}{}
+	}
 	// The result may have been shown meanwhile. A page never changes after it
 	// was returned, so then the preview stays.
 	for i := range s.pool {
 		if r := &s.pool[i]; r.ID == id {
-			if ok {
+			// A duplicate that arrived meanwhile may have brought a better photo and
+			// withdrawn this one.
+			if r.OriginalURL != original {
+				break
+			}
+			if ok && width*height > r.Width*r.Height && sameShape(width, height, r.OriginalWidth, r.OriginalHeight) {
 				r.MediaURL, r.Width, r.Height = original, width, height
 			}
 			r.OriginalURL, r.OriginalWidth, r.OriginalHeight = "", 0, 0
@@ -61,4 +73,18 @@ func (e *Engine) checkPhoto(s *session, id, original string, used *int) {
 		}
 	}
 	e.checkPhotosLocked(s)
+	// Whoever found no slot gets the ones left over.
+	waiting := e.photoQueue
+	e.photoQueue = nil
+	for _, other := range waiting {
+		other.queued = false
+		e.checkPhotosLocked(other)
+	}
+}
+
+// sameShape tells the announced picture from a stand-in, such as a pixel or a
+// "no hotlinking" sign. A camera's picture may be stored on its side.
+func sameShape(width, height, claimedWidth, claimedHeight int) bool {
+	near := func(a, b int) bool { return 20*max(a-b, b-a) <= max(a, b) }
+	return near(width*claimedHeight, height*claimedWidth) || near(width*claimedWidth, height*claimedHeight)
 }
