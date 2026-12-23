@@ -20,7 +20,8 @@ core connection exposes only the shared functions and bridge API granted to
 - `cmd/bot`: process wiring, startup (`getMe` token check, `deleteWebhook`,
   command-menu registration), the `/healthz` server, and graceful shutdown.
 - `internal/config`: environment parsing with defaults for every value.
-- `internal/httpx`: tuned outbound search HTTP transport. Telegram long polling
+- `internal/httpx`: tuned outbound search HTTP transport, and a second client for
+  URLs found on the web that connects only to public addresses. Telegram long polling
   stays in `asterfield-dev/tg`, whose held-open connections need different timeouts.
 - `internal/search`: the media-search domain model (`MediaResult`), shared
   `Backend`/`PageRequest`/`Page` contract, source continuation contract, and
@@ -146,8 +147,8 @@ not create a database, and native search does not add one.
   private addresses and unsafe redirects and enforce response size limits.
 - Native adapters depend on source markup/API responses. Fixture-based parser
   tests and query-free source errors/timings are needed to detect changes.
-- Both databases are nil-safe: an unset or unreachable store makes every call a
-  harmless no-op, so search keeps working and language reads degrade to the
+- Both databases are nil-safe and connect in the background, for as long as it
+  takes: an unset or unreachable store makes every call a harmless no-op, so search keeps working and language reads degrade to the
   Telegram hint.
 - Writes to core go only through its SECURITY DEFINER functions, so searchy holds
   the minimum privilege needed and cannot corrupt shared identity data.

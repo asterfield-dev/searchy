@@ -93,8 +93,12 @@ private by design, and production-minded.
   not sufficient evidence of Telegram compatibility. Normalize/filter unsupported
   formats at the source boundary and use a provider's compatible preview when
   needed; inline photo URLs and video covers must be Telegram-compatible JPEGs.
+- `MediaResult.OriginalURL` is unchecked. An inline answer must not use it; the
+  engine moves it to `MediaURL` once a `PhotoChecker` has accepted it, and only
+  for results that are not on a returned page yet.
 - Any server-side media fetching must reject private addresses and unsafe
-  redirects and enforce response size limits. Keep the vido cache/path rules.
+  redirects and enforce response size limits: use `httpx.NewPublic()`. Keep the
+  vido cache/path rules.
 
 ### SearXNG fallback and switchback
 
