@@ -1,7 +1,9 @@
 package stream
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -14,95 +16,32 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 	defer e.wg.Done()
 	defer j.cancel()
 	defer j.cancelNative()
+	e.mu.Lock()
+	window := j.start
+	e.mu.Unlock()
 	quality := time.NewTimer(e.options.FirstPageWait)
 	defer quality.Stop()
 	qualityC := quality.C
 	nativeC := j.native.Done()
-	defer func() {
-		e.mu.Lock()
-		if s.job == j {
-			if j.ctx.Err() != nil || j.native.Err() != nil {
-				for i := range s.states {
-					state := &s.states[i]
-					if state.pending || !state.done && !state.failed && state.calls == 0 {
-						state.failed = true
-						s.retry = true
-						s.degraded = true
-					}
-				}
-				if s.fallback.pending {
-					s.fallback.failed = true
-					s.retry = true
-					s.degraded = true
-				}
-			}
-			for i := range s.states {
-				s.states[i].pending = false
-			}
-			s.fallback.pending = false
-			s.job = nil
-			e.clearLeasesLocked(s)
-			if s.retry {
-				e.unlinkKeyLocked(s)
-			}
-		}
-		e.jobs--
-		e.notifyLocked()
-		e.mu.Unlock()
-	}()
 	for {
 		e.mu.Lock()
 		if e.closed || s.evicted || s.job != j || j.ctx.Err() != nil {
+			e.finishLocked(s, j)
 			e.mu.Unlock()
 			return
 		}
-		// Every provider receives an initial opportunity. Continuations are
-		// fetched only to fill a bounded lookahead, preserving their leftovers.
-		if j.native.Err() == nil && !s.limited {
-			initial := false
-			for _, state := range s.states {
-				if !state.done && !state.failed && state.calls == 0 {
-					initial = true
-					break
-				}
-			}
-			for i := range s.states {
-				state := &s.states[i]
-				if state.done || state.failed || state.pending || state.calls >= maxPages {
-					continue
-				}
-				// A fast provider's continuation must not take the last slot
-				// before another provider has made its first request.
-				if initial && state.calls > 0 {
-					continue
-				}
-				if state.calls > 0 && (len(s.pool) >= j.target || s.count+len(s.pool) >= s.budget) {
-					continue
-				}
-				if e.active >= e.options.MaxConcurrent || e.sources[i].active >= min(2, e.options.MaxConcurrent) {
-					continue
-				}
-				cursor := e.openCursor(state.cursor)
-				state.pending = true
-				state.calls++
-				e.active++
-				e.sources[i].active++
-				go e.callSource(s, j, i, query, language, cursor)
-			}
+		if !window.Equal(j.start) {
+			// The user asked for this guess: the window counts from that moment.
+			window = j.start
+			quality.Reset(e.options.FirstPageWait)
+			qualityC = quality.C
 		}
-		nativePending := false
-		if j.native.Err() == nil && !s.limited {
-			for _, state := range s.states {
-				if state.pending || !state.done && !state.failed && state.calls < maxPages && (state.calls == 0 || len(s.pool) < j.target && s.count+len(s.pool) < s.budget) {
-					nativePending = true
-				}
-			}
-		}
+		nativePending := e.startSourcesLocked(s, j, query, language)
 		windowPassed := time.Since(j.start) >= e.options.FirstPageWait
 		weak := s.count == 0 && clearlyWeak(query, s.pool)
 		// A healthy single provider does not pay the fallback's latency. Once a
 		// fallback has supplied results its own exact continuation is preserved.
-		wantFallback := e.options.Fallback != nil && !s.limited && !s.fallback.done && !s.fallback.failed && !s.fallback.pending && s.fallback.calls < maxPages && s.count+len(s.pool) < s.budget && (s.fallback.calls > 0 && len(s.pool) < j.target || weak && (windowPassed || !nativePending))
+		wantFallback := e.options.Fallback != nil && !s.ahead && !s.limited && !s.fallback.done && !s.fallback.failed && !s.fallback.pending && s.fallback.calls < maxPages && s.count+len(s.pool) < s.budget && (s.fallback.calls > 0 && len(s.pool) < j.target || weak && (windowPassed || !nativePending))
 		if wantFallback && e.active < e.options.MaxConcurrent && e.fallbacks < min(2, e.options.MaxConcurrent) {
 			cursor := e.openCursor(s.fallback.cursor)
 			s.fallback.pending = true
@@ -111,8 +50,11 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 			e.fallbacks++
 			go e.callFallback(s, j, query, language, cats, cursor, limit, waitAll)
 		}
-		fallbackPending := s.fallback.pending || wantFallback
-		if !nativePending && !fallbackPending {
+		// Whoever waits for this job must see it end in the same step that found
+		// nothing left to do, or a late request could join a job that is over.
+		// A spent budget ends it early: no page could take another result.
+		if !nativePending && !s.fallback.pending && !wantFallback || s.count >= s.budget {
+			e.finishLocked(s, j)
 			e.mu.Unlock()
 			return
 		}
@@ -132,24 +74,143 @@ func (e *Engine) run(s *session, j *job, query, language string, cats []search.C
 	}
 }
 
-func (e *Engine) callSource(s *session, j *job, index int, query, language, cursor string) {
+// startSourcesLocked launches what the job may ask for now and reports whether
+// it still waits for a native source. Every provider receives an initial
+// opportunity. Continuations are fetched only to fill a bounded lookahead,
+// preserving their leftovers. A guess asks only the sources that tolerate it,
+// once each, inside limits of its own.
+func (e *Engine) startSourcesLocked(s *session, j *job, query, language string) bool {
+	if j.native.Err() != nil || s.limited {
+		return false
+	}
+	initial := false
+	for i, state := range s.states {
+		if !state.done && !state.failed && state.calls == 0 && (!s.ahead || e.sources[i].guesses) {
+			initial = true
+			break
+		}
+	}
+	pending := false
+	for i := range s.states {
+		state, src := &s.states[i], &e.sources[i]
+		if state.pending {
+			pending = true
+			continue
+		}
+		if state.done || state.failed || state.calls >= maxPages || s.ahead && (!src.guesses || state.calls > 0) {
+			continue
+		}
+		if state.calls > 0 && (len(s.pool) >= j.target || s.count+len(s.pool) >= s.budget) {
+			continue
+		}
+		pending = true
+		// A fast provider's continuation must not take the last slot before
+		// another provider has made its first request.
+		if initial && state.calls > 0 {
+			continue
+		}
+		if s.ahead {
+			if e.ahead.calls >= maxAheadCalls || src.guessing >= maxGuesses {
+				continue
+			}
+			e.ahead.calls++
+			src.guessing++
+		} else {
+			if e.active >= e.options.MaxConcurrent || src.active >= min(2, e.options.MaxConcurrent) {
+				continue
+			}
+			e.active++
+			src.active++
+		}
+		cursor := e.openCursor(state.cursor)
+		state.pending = true
+		state.calls++
+		go e.callSource(s, j, i, query, language, cursor, s.ahead)
+	}
+	return pending
+}
+
+// finishLocked detaches the job. Sources it never heard back from count as
+// failed, unless nobody was waiting for them any more.
+func (e *Engine) finishLocked(s *session, j *job) {
+	if s.job == j {
+		if s.count < s.budget && (j.ctx.Err() != nil || j.native.Err() != nil) {
+			for i := range s.states {
+				state := &s.states[i]
+				if state.pending || !state.done && !state.failed && state.calls == 0 {
+					state.failed = true
+					s.failed = true
+				}
+			}
+			if s.fallback.pending {
+				s.fallback.failed = true
+				s.failed = true
+			}
+		}
+		for i := range s.states {
+			s.states[i].pending = false
+		}
+		s.fallback.pending = false
+		s.job = nil
+		e.clearLeasesLocked(s)
+		// A short page plus a failure is not worth keeping for the next person.
+		if s.failed && s.thin {
+			s.retry = true
+		}
+		if s.retry {
+			e.unlinkKeyLocked(s)
+		}
+	}
+	if j.ahead {
+		e.ahead.jobs--
+		if s.ahead && len(s.pool) == 0 {
+			e.removeLocked(s)
+		}
+	} else {
+		e.jobs--
+	}
+	e.notifyLocked()
+}
+
+func (e *Engine) callSource(s *session, j *job, index int, query, language, cursor string, guessed bool) {
 	start := time.Now()
-	page, err := e.sources[index].backend.SearchSource(j.native, search.SourceRequest{Query: query, Language: language, Cursor: cursor})
-	if j.native.Err() != nil {
-		err = j.native.Err()
+	ctx := j.native
+	if guessed {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, aheadTimeout)
+		defer cancel()
+	}
+	page, err := e.sources[index].backend.SearchSource(ctx, search.SourceRequest{Query: query, Language: language, Cursor: cursor})
+	if ctx.Err() != nil {
+		err = ctx.Err()
 	}
 	// Clone while the provider still owns the returned slice; session storage
 	// never aliases a provider's reusable response or the caller's results.
 	page.Results = boundedResults(page.Results, s.budget)
-	e.diagnose(e.sources[index].name, start, len(page.Results), page.Degraded, err, j.native.Err() != nil)
+	e.diagnose(e.sources[index].name, start, len(page.Results), page.Degraded, err)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.active--
-	e.sources[index].active--
+	if err != nil && !errors.Is(err, context.Canceled) && e.sources[index].guesses {
+		// Whatever the trouble is, the source has no capacity to spare.
+		e.ahead.pausedUntil = time.Now().Add(aheadPause)
+	}
+	if guessed {
+		e.ahead.calls--
+		e.sources[index].guessing--
+	} else {
+		e.active--
+		e.sources[index].active--
+	}
 	if !s.evicted && s.job == j {
 		state := &s.states[index]
 		state.pending = false
-		e.acceptLocked(s, state, query, cursor, page.NextCursor, page.Results, page.Degraded, err, e.sources[index].category)
+		if guessed && !s.ahead && err != nil && !errors.Is(err, search.ErrSourcePaused) {
+			// Someone is waiting for this search now, and a guess gets less time
+			// than a request: let the source try again on the request's terms.
+			state.calls = 0
+		} else {
+			e.acceptLocked(s, state, query, cursor, page.NextCursor, page.Results, page.Degraded, err, e.sources[index].category)
+		}
 	}
 	e.notifyLocked()
 }
@@ -173,7 +234,7 @@ func (e *Engine) callFallback(s *session, j *job, query, language string, cats [
 		}
 	}
 	page.Results = filtered
-	e.diagnose("fallback", start, len(page.Results), page.Degraded, err, j.ctx.Err() != nil)
+	e.diagnose("fallback", start, len(page.Results), page.Degraded, err)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.active--
@@ -195,8 +256,7 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 		if state.calls >= maxPages {
 			state.done = true
 		}
-		s.retry = true
-		s.degraded = true
+		s.failed = true
 		// Errors may contain echoed request URLs. They are deliberately not
 		// retained, wrapped or logged, including through an injected logger.
 		return
@@ -228,8 +288,7 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 		}
 	}
 	if degraded {
-		s.retry = true
-		s.degraded = true
+		s.failed = true
 	}
 	filtered := results[:0]
 	for _, r := range results {
@@ -241,21 +300,35 @@ func (e *Engine) acceptLocked(s *session, state *continuation, query, cursor, ne
 	e.mergeLocked(s, query, filtered)
 }
 
-func (e *Engine) diagnose(name string, start time.Time, count int, degraded bool, err error, canceled bool) {
-	status := "ok"
-	if degraded {
+// diagnose reports a source call without the query or provider text. Routine
+// calls stay at debug level; a source changing between working and failing is
+// logged once, because that is what an operator has to know.
+func (e *Engine) diagnose(name string, start time.Time, count int, degraded bool, err error) {
+	status, reason := "ok", search.FailureReason(err)
+	switch {
+	case errors.Is(err, context.Canceled):
+		status = "canceled"
+	case errors.Is(err, search.ErrSourcePaused):
+		status = "paused"
+	case err != nil:
+		status = "error"
+	case degraded:
 		status = "degraded"
 	}
-	if err != nil {
-		status = "error"
+	level := slog.LevelDebug
+	if status != "canceled" {
+		state := status + "/" + reason
+		e.mu.Lock()
+		before, known := e.reported[name]
+		e.reported[name] = state
+		e.mu.Unlock()
+		if status != "ok" && before != state {
+			level = slog.LevelWarn
+		} else if status == "ok" && known && before != state {
+			level = slog.LevelInfo
+		}
 	}
-	if errors.Is(err, search.ErrSourcePaused) {
-		status = "paused"
-	}
-	if canceled {
-		status = "canceled"
-	}
-	e.options.Logger.Debug("search source", "source", name, "status", status, "results", count, "duration_ms", time.Since(start).Milliseconds())
+	e.options.Logger.Log(context.Background(), level, "search source", "source", name, "status", status, "reason", reason, "results", count, "duration_ms", time.Since(start).Milliseconds())
 }
 
 func clearlyWeak(query string, pool []search.MediaResult) bool {

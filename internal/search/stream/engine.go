@@ -39,6 +39,7 @@ type Options struct {
 	Sources       []search.Source
 	Rank          func(string, []search.MediaResult, int) []search.MediaResult
 	Fallback      search.Backend
+	Suggester     search.Suggester // completes typed queries; nil turns ahead search off
 	FirstPageWait time.Duration
 	Timeout       time.Duration
 	NativeTimeout time.Duration
@@ -63,6 +64,8 @@ type Engine struct {
 	active      int
 	jobs        int
 	fallbacks   int
+	ahead       aheadState
+	reported    map[string]string // last logged state per source
 	owners      map[[32]byte]map[*subscription]struct{}
 	leases      map[[32]byte]*lease
 	leaseLRU    list.List
@@ -79,6 +82,8 @@ type source struct {
 	name     string
 	category search.Category
 	active   int
+	guesses  bool // tolerates speculative requests
+	guessing int
 }
 
 type continuation struct {
@@ -110,10 +115,12 @@ type session struct {
 	count     int
 	budget    int
 	refs      int
-	retry     bool
-	degraded  bool
+	failed    bool // a source failed in the current or last job
+	thin      bool // a page was frozen without enough results for its categories
+	retry     bool // a fresh search must not reuse this session
 	limited   bool
 	evicted   bool
+	ahead     bool // prepared from a guess and not requested by anyone yet
 	job       *job
 	leases    map[[32]byte]struct{}
 }
@@ -125,6 +132,7 @@ type job struct {
 	cancelNative context.CancelFunc
 	start        time.Time
 	target       int
+	ahead        bool // counted against the ahead limits, not the user limits
 }
 
 type subscription struct {
@@ -171,6 +179,7 @@ func New(o Options) *Engine {
 	e := &Engine{
 		options: o, byKey: make(map[[32]byte]*session), byID: make(map[[16]byte]*session),
 		owners: make(map[[32]byte]map[*subscription]struct{}), leases: make(map[[32]byte]*lease), changed: make(chan struct{}),
+		ahead: aheadState{owners: make(map[[32]byte]*guess), tokens: aheadBurst}, reported: make(map[string]string),
 		ctx: ctx, cancel: cancel,
 	}
 	if _, err := rand.Read(e.secret[:]); err != nil {
@@ -200,7 +209,8 @@ func New(o Options) *Engine {
 			continue
 		}
 		registered[identity] = true
-		e.sources = append(e.sources, source{backend: s, name: boundedString(s.Name(), 128), category: cat})
+		tolerant, ok := s.(search.AheadSource)
+		e.sources = append(e.sources, source{backend: s, name: boundedString(s.Name(), 128), category: cat, guesses: ok && tolerant.SearchesAhead()})
 		writePart(h, s.Name())
 		writePart(h, string(cat))
 	}
@@ -239,7 +249,7 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 	if err := ctx.Err(); err != nil {
 		return search.Page{}, err
 	}
-	r.Query = strings.TrimSpace(r.Query)
+	r = e.normalize(r)
 	if len(r.Query) > 4096 {
 		return search.Page{}, errors.New("search query too long")
 	}
@@ -261,20 +271,9 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 		if l := e.leases[owner]; l != nil {
 			e.dropLeaseLocked(l)
 		}
+		e.revokeGuessLocked(owner)
 		return search.Page{}, nil
 	}
-	r.Categories = categories(r.Categories)
-	r.Language = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(r.Language), "_", "-"))
-	if r.Language == "" {
-		r.Language = "en"
-	}
-	if r.Limit <= 0 {
-		r.Limit = 24
-		if r.WaitAll {
-			r.Limit = min(50, e.options.MaxResults)
-		}
-	}
-	r.Limit = min(r.Limit, 50)
 	key := e.requestKey(r)
 	owner := e.ownerKey(r.UserID, r.Scope)
 	var id [16]byte
@@ -320,12 +319,16 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			s = nil
 		}
 		if s == nil {
-			if !e.makeSessionRoomLocked() {
+			if !e.makeSessionRoomLocked(false) {
 				e.mu.Unlock()
 				return search.Page{}, search.ErrBusy
 			}
 			s = e.newSessionLocked(key, r)
 		}
+	}
+	warm := s.ahead
+	if warm {
+		e.promoteLocked(s)
 	}
 	e.lru.MoveToFront(s.element)
 	for old := range e.owners[owner] {
@@ -354,7 +357,8 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 	e.subscribers++
 	s.refs++
 	if s.job == nil {
-		if !e.startLocked(s, r) {
+		// A page that is already complete does not need a free slot.
+		if !e.startLocked(s, r) && !e.coveredLocked(s, r) {
 			e.unsubscribeLocked(owner, sub, false)
 			e.mu.Unlock()
 			return search.Page{}, search.ErrBusy
@@ -384,17 +388,21 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 		}
 		if index < len(s.pages) {
 			page := e.pageLocked(s, index, key, owner)
+			page.Ahead = warm
 			e.mu.Unlock()
 			return page, nil
 		}
-		complete := s.job == nil
-		ready := complete
-		useful := len(s.pool) >= min(3, r.Limit) || !clearlyWeak(r.Query, s.pool)
-		if !r.WaitAll && s.job != nil && useful && time.Since(s.job.start) >= e.options.FirstPageWait {
-			ready = true
+		// A page is ready as soon as it is full: waiting longer only lets slower
+		// sources compete for places, and their results still reach later pages.
+		// A grid has no later pages, so it gives them the whole window first.
+		covered := e.coveredLocked(s, r)
+		ready := s.job == nil || covered && !r.WaitAll
+		if !ready && time.Since(s.job.start) >= e.options.FirstPageWait {
+			useful := len(s.pool) >= min(3, r.Limit) || !clearlyWeak(r.Query, s.pool)
+			ready = covered || useful && !r.WaitAll
 		}
 		if ready {
-			if len(s.pool) == 0 && s.retry {
+			if len(s.pool) == 0 && s.failed {
 				e.unlinkKeyLocked(s)
 				e.mu.Unlock()
 				return search.Page{Degraded: true}, ErrUnavailable
@@ -403,9 +411,11 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			if r.WaitAll {
 				n = min(s.budget, len(s.pool))
 			}
-			// Degraded means a source failed. A page sent while slow sources are
-			// still running is complete as frozen: their results go to later pages.
-			f := frozenPage{results: cloneResults(s.pool[:n]), degraded: s.degraded}
+			// Degraded means a failed source left this page short. A full page is
+			// complete whoever failed, and so is a page sent while slow sources are
+			// still running: their results go to later pages.
+			f := frozenPage{results: cloneResults(s.pool[:n]), degraded: s.failed && !covered}
+			s.thin = s.thin || !covered
 			// A small frozen slice must not pin an entire old lookahead array.
 			s.pool = cloneResults(s.pool[n:])
 			for _, result := range f.results {
@@ -416,12 +426,13 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 			s.count += n
 			f.more = !r.WaitAll && len(s.pages)+1 < maxPages && s.count < s.budget && e.moreLocked(s)
 			s.pages = append(s.pages, f)
-			if len(f.results) == 0 || s.degraded {
+			if len(f.results) == 0 || f.degraded {
 				s.retry = true
 				e.unlinkKeyLocked(s)
 			}
 			e.notifyLocked()
 			page := e.pageLocked(s, index, key, owner)
+			page.Ahead = warm
 			e.mu.Unlock()
 			return page, nil
 		}
@@ -432,6 +443,58 @@ func (e *Engine) SearchPage(ctx context.Context, r search.PageRequest) (search.P
 		case <-changed:
 		}
 	}
+}
+
+// normalize applies the defaults that are part of a search's identity, so a
+// guess and the request it anticipates meet in the same session.
+func (e *Engine) normalize(r search.PageRequest) search.PageRequest {
+	r.Query = strings.TrimSpace(r.Query)
+	r.Categories = categories(r.Categories)
+	r.Language = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(r.Language), "_", "-"))
+	if r.Language == "" {
+		r.Language = "en"
+	}
+	if r.Limit <= 0 {
+		r.Limit = 24
+		if r.WaitAll {
+			r.Limit = min(50, e.options.MaxResults)
+		}
+	}
+	r.Limit = min(r.Limit, 50)
+	return r
+}
+
+// coveredLocked reports whether the pool fills the next page on its own, with
+// a fair share for every requested category that has a source.
+func (e *Engine) coveredLocked(s *session, r search.PageRequest) bool {
+	want := min(r.Limit, s.budget-s.count)
+	if want <= 0 {
+		return true
+	}
+	if len(s.pool) < want {
+		return false
+	}
+	served := make([]search.Category, 0, len(r.Categories))
+	for _, cat := range r.Categories {
+		for _, src := range e.sources {
+			if src.category == cat {
+				served = append(served, cat)
+				break
+			}
+		}
+	}
+	for _, cat := range served {
+		count := 0
+		for _, result := range s.pool {
+			if result.Category == cat {
+				count++
+			}
+		}
+		if count < want/len(served) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) newSessionLocked(key [32]byte, r search.PageRequest) *session {
@@ -470,6 +533,8 @@ func (e *Engine) startLocked(s *session, r search.PageRequest) bool {
 	}
 	s.fallback.failed = false
 	s.fallback.pending = false
+	// A session cut short by the cache budget stays incomplete for good.
+	s.failed = s.limited
 	s.job = j
 	e.jobs++
 	e.wg.Add(1)
@@ -500,8 +565,12 @@ func (e *Engine) unsubscribeLocked(owner [32]byte, sub *subscription, aborted bo
 func (e *Engine) cancelUnusedLocked(s *session) {
 	if s.refs == 0 && len(s.leases) == 0 && s.job != nil {
 		s.job.cancel()
-		s.retry = true
-		e.unlinkKeyLocked(s)
+		// Full pages already returned stay valid for the next person, and the
+		// missing sources are asked again if somebody scrolls that far.
+		if s.thin || len(s.pages) == 0 {
+			s.retry = true
+			e.unlinkKeyLocked(s)
+		}
 	}
 }
 
@@ -582,6 +651,9 @@ func (e *Engine) removeLocked(s *session) {
 		return
 	}
 	s.evicted = true
+	if s.ahead {
+		e.ahead.sessions--
+	}
 	e.clearLeasesLocked(s)
 	if s.job != nil {
 		s.job.cancel()
@@ -601,20 +673,29 @@ func (e *Engine) expireLocked(now time.Time) {
 	}
 }
 
-func (e *Engine) victimLocked(keep *session) *session {
+// victimLocked picks what to evict: an unused guess first, then the search
+// idle for longest. Guesses never push out a search someone made.
+func (e *Engine) victimLocked(keep *session, forGuess bool) *session {
+	var idle *session
 	for el := e.lru.Back(); el != nil; el = el.Prev() {
 		s := el.Value.(*session)
-		if s != keep && s.refs == 0 {
+		if s == keep || s.refs != 0 {
+			continue
+		}
+		if s.ahead {
 			return s
 		}
+		if idle == nil && !forGuess {
+			idle = s
+		}
 	}
-	return nil
+	return idle
 }
 
-func (e *Engine) makeSessionRoomLocked() bool {
+func (e *Engine) makeSessionRoomLocked(forGuess bool) bool {
 	limit := min(maxSessionCount, max(1, e.options.CacheSize))
 	for len(e.byID) >= limit {
-		v := e.victimLocked(nil)
+		v := e.victimLocked(nil, forGuess)
 		if v == nil {
 			return false
 		}
@@ -634,6 +715,7 @@ func (e *Engine) reap() {
 		case now := <-ticker.C:
 			e.mu.Lock()
 			e.expireLocked(now)
+			e.forgetGuessesLocked()
 			e.mu.Unlock()
 		}
 	}
@@ -665,10 +747,15 @@ func writePart(h hash.Hash, text string) {
 	h.Write([]byte(text))
 }
 
+// foldQuery drops differences no source distinguishes: case and spacing.
+func foldQuery(query string) string {
+	return strings.ToLower(strings.Join(strings.Fields(query), " "))
+}
+
 func (e *Engine) requestKey(r search.PageRequest) [32]byte {
 	h := hmac.New(sha256.New, e.secret[:])
 	h.Write(e.fingerprint[:])
-	writePart(h, r.Query)
+	writePart(h, foldQuery(r.Query))
 	for _, cat := range r.Categories {
 		writePart(h, string(cat))
 	}

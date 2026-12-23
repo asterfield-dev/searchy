@@ -395,7 +395,7 @@ func TestEmptyFailureAndDegradedFreshSearchesRetry(t *testing.T) {
 					case "empty":
 						return search.SourcePage{}, nil
 					default:
-						return search.SourcePage{Results: media(0, 30), Degraded: true}, nil
+						return search.SourcePage{Results: media(0, 20), Degraded: true}, nil
 					}
 				}
 				return search.SourcePage{Results: media(0, 30)}, nil
@@ -412,12 +412,8 @@ func TestEmptyFailureAndDegradedFreshSearchesRetry(t *testing.T) {
 			if _, err := e.SearchPage(context.Background(), r); err != nil || calls.Load() != 2 {
 				t.Fatalf("successful cache miss: %v calls=%d", err, calls.Load())
 			}
-			if old.NextOffset != "" {
-				r.Offset = old.NextOffset
-				p, err := e.SearchPage(context.Background(), r)
-				if err != nil || len(p.Results) != 6 {
-					t.Fatalf("previous successful cursor lost: %+v %v", p, err)
-				}
+			if mode == "degraded" && (!old.Degraded || len(old.Results) != 20) {
+				t.Fatalf("short page beside trouble looks complete: %d results", len(old.Results))
 			}
 		})
 	}
@@ -469,14 +465,14 @@ func TestFailedContinuationRetriesExactCursorWithoutLosingTail(t *testing.T) {
 }
 
 func TestUnseenCorroborationAndAuthoritativeRankFiltering(t *testing.T) {
-	one, two := media(0, 30), media(0, 30)
+	// Neither provider fills the page alone, so it has to wait for both.
+	one, two := media(0, 20), media(0, 20)
 	for i := range one {
 		one[i].Engine = "one"
 		two[i].Engine = "two"
 		two[i].ID = "different-" + two[i].ID
 		two[i].Positions = []int{2}
 	}
-	// The gate keeps both provider results inside the quality window.
 	gate := make(chan struct{})
 	var started atomic.Int32
 	var rankSawVariants atomic.Bool
@@ -492,7 +488,7 @@ func TestUnseenCorroborationAndAuthoritativeRankFiltering(t *testing.T) {
 		}
 	}
 	e := newEngine(t, Options{Sources: []search.Source{sourceFunc("one", wrap(one)), sourceFunc("two", wrap(two))}, Rank: func(_ string, in []search.MediaResult, _ int) []search.MediaResult {
-		if len(in) >= 59 {
+		if len(in) >= 39 {
 			rankSawVariants.Store(true)
 		}
 		out := in[:0]
@@ -532,8 +528,10 @@ func TestStringBoundsAndCursorEncryption(t *testing.T) {
 			}
 		}
 	}
+	// Close does not wait for calls in flight, so they may still be logging.
+	var mu sync.Mutex
 	var log bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logger := slog.New(slog.NewTextHandler(lockedWriter{&mu, &log}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := newEngine(t, Options{Logger: logger, Sources: []search.Source{sourceFunc("safe-source", func(_ context.Context, r search.SourceRequest) (search.SourcePage, error) {
 		if r.Cursor == "" {
 			return search.SourcePage{Results: media(0, 30), NextCursor: r.Query}, nil
@@ -553,6 +551,8 @@ func TestStringBoundsAndCursorEncryption(t *testing.T) {
 	}
 	e.mu.Unlock()
 	e.Close()
+	mu.Lock()
+	defer mu.Unlock()
 	if strings.Contains(log.String(), r.Query) || strings.Contains(log.String(), "https://upstream.test") {
 		t.Fatalf("private diagnostics: %s", log.String())
 	}
@@ -573,6 +573,122 @@ func TestPausedSourceDoesNotMarkPageDegraded(t *testing.T) {
 	p, err := e.SearchPage(context.Background(), request())
 	if err != nil || len(p.Results) != 10 || p.Degraded || calls.Load() != 1 {
 		t.Fatalf("page with a paused source: %+v %v calls=%d", p, err, calls.Load())
+	}
+}
+
+// A page missing a whole category is short even when it is full of the other
+// one. The next search starts over, and cursors already handed out still work.
+func TestMissingCategoryIsSearchedAgainAndOldCursorSurvives(t *testing.T) {
+	var calls atomic.Int32
+	e := newEngine(t, Options{MaxResults: 60, Sources: []search.Source{
+		constantSource("images", media(0, 30)),
+		fakeSource{name: "videos", cat: search.CatVideo, fn: func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+			if calls.Add(1) == 1 {
+				return search.SourcePage{}, errors.New("upstream HTTP 500")
+			}
+			videos := media(100, 20)
+			for i := range videos {
+				videos[i].Category = search.CatVideo
+			}
+			return search.SourcePage{Results: videos}, nil
+		}},
+	}})
+	r := request()
+	r.Categories = nil
+	old, err := e.SearchPage(context.Background(), r)
+	if err != nil || !old.Degraded || old.NextOffset == "" {
+		t.Fatalf("page without videos: degraded=%v, %v", old.Degraded, err)
+	}
+	fresh, err := e.SearchPage(context.Background(), r)
+	if err != nil || fresh.Degraded || calls.Load() != 2 {
+		t.Fatalf("fresh search: degraded=%v calls=%d, %v", fresh.Degraded, calls.Load(), err)
+	}
+	r.Offset = old.NextOffset
+	if p, err := e.SearchPage(context.Background(), r); err != nil || len(p.Results) == 0 {
+		t.Fatalf("earlier cursor lost: %+v %v", p, err)
+	}
+}
+
+func TestFailedSourceDoesNotSpoilFullPage(t *testing.T) {
+	var calls atomic.Int32
+	e := newEngine(t, Options{Sources: []search.Source{
+		sourceFunc("healthy", func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+			calls.Add(1)
+			return search.SourcePage{Results: media(0, 30)}, nil
+		}),
+		sourceFunc("broken", func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+			return search.SourcePage{}, errors.New("upstream HTTP 403")
+		}),
+	}})
+	p, err := e.SearchPage(context.Background(), request())
+	if err != nil || len(p.Results) != 24 || p.Degraded {
+		t.Fatalf("full page beside a failed source: %d results degraded=%v, %v", len(p.Results), p.Degraded, err)
+	}
+	eventually(t, func() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.jobs == 0 })
+	again, err := e.SearchPage(context.Background(), request())
+	if err != nil || !reflect.DeepEqual(p, again) || calls.Load() != 1 {
+		t.Fatalf("full page was searched again: calls=%d, %v", calls.Load(), err)
+	}
+}
+
+func TestFullPageDoesNotWaitForSlowSources(t *testing.T) {
+	video := func(start, count int) []search.MediaResult {
+		out := media(start, count)
+		for i := range out {
+			out[i].Category = search.CatVideo
+		}
+		return out
+	}
+	slow := func(name string) search.Source {
+		return sourceFunc(name, func(ctx context.Context, _ search.SourceRequest) (search.SourcePage, error) {
+			<-ctx.Done()
+			return search.SourcePage{}, ctx.Err()
+		})
+	}
+	constantVideo := func(results []search.MediaResult) search.Source {
+		return fakeSource{name: "videos", cat: search.CatVideo, fn: func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+			return search.SourcePage{Results: results}, nil
+		}}
+	}
+	for name, test := range map[string]struct {
+		videos int
+		early  bool
+	}{"both categories": {30, true}, "too few videos": {5, false}} {
+		t.Run(name, func(t *testing.T) {
+			window := 200 * time.Millisecond
+			e := newEngine(t, Options{FirstPageWait: window, Sources: []search.Source{
+				constantSource("images", media(0, 35)), constantVideo(video(100, test.videos)), slow("slow"),
+			}})
+			r := request()
+			r.Categories = nil
+			start := time.Now()
+			p, err := e.SearchPage(context.Background(), r)
+			elapsed := time.Since(start)
+			if err != nil || len(p.Results) != 24 || p.Degraded || p.NextOffset == "" {
+				t.Fatalf("first page: %d results degraded=%v, %v", len(p.Results), p.Degraded, err)
+			}
+			if test.early != (elapsed < window/2) {
+				t.Fatalf("page returned after %v, window %v", elapsed, window)
+			}
+		})
+	}
+}
+
+func TestQueryIdentityIgnoresCaseAndSpacing(t *testing.T) {
+	var calls atomic.Int32
+	e := newEngine(t, Options{Sources: []search.Source{sourceFunc("once", func(context.Context, search.SourceRequest) (search.SourcePage, error) {
+		calls.Add(1)
+		return search.SourcePage{Results: media(0, 30)}, nil
+	})}})
+	for _, query := range []string{"Steam Locomotive", "steam  locomotive", " STEAM locomotive "} {
+		r := request()
+		r.Query = query
+		if _, err := e.SearchPage(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("one query searched %d times", calls.Load())
 	}
 }
 
