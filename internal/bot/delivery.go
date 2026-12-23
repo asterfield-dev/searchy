@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -15,19 +16,79 @@ import (
 	vidobridge "searchy/internal/vido"
 )
 
-// outage counts failures in a row of something polled every second, so that a
-// database that is down for an hour does not fill the log.
-type outage int
+// drainTimes is how long after a stop signal the vido workers go on with what
+// they have claimed, each counted from the signal. Until begin they start further
+// operations. Until send the one under way may finish. Until record its outcome
+// is written to core. cmd/bot waits 20 seconds before it closes the database.
+var drainTimes = struct{ begin, send, record time.Duration }{6 * time.Second, 12 * time.Second, 18 * time.Second}
 
-// worthLogging counts one more failure: the first three are logged, then one a
-// minute.
-func (o *outage) worthLogging() bool {
-	*o++
-	return *o <= 3 || *o%60 == 0
+// drain holds the contexts of a worker's stages. All of them outlive the bot's
+// own context, which only says when to stop claiming.
+type drain struct{ begin, send, record context.Context }
+
+func newDrain(ctx context.Context) (d drain, release func()) {
+	all, release := context.WithCancel(context.WithoutCancel(ctx))
+	outlive := func(grace time.Duration) context.Context {
+		stage, cancel := context.WithCancel(all)
+		context.AfterFunc(ctx, func() {
+			sleep(stage, grace)
+			cancel()
+		})
+		return stage
+	}
+	return drain{begin: outlive(drainTimes.begin), send: outlive(drainTimes.send), record: outlive(drainTimes.record)}, release
+}
+
+const maxClaimInterval = 15 * time.Second
+
+// claimInterval is how often an idle worker looks for work.
+var claimInterval = time.Second
+
+// claimPace spaces the claims of a worker, further apart while core does not
+// answer. It logs when that starts and when it ends, not every attempt.
+type claimPace struct {
+	log      *slog.Logger
+	worker   string
+	failures int
+	since    time.Time
+}
+
+// next takes the outcome of a claim and returns the wait before the next one.
+func (p *claimPace) next(err error) time.Duration {
+	if err == nil {
+		if p.failures > 0 {
+			p.log.Info("vido bridge answers again", "worker", p.worker,
+				"failed_claims", p.failures, "after", time.Since(p.since).Round(time.Second).String())
+		}
+		p.failures = 0
+		return claimInterval
+	}
+	if p.failures == 0 {
+		p.since = time.Now()
+		p.log.Warn("vido bridge does not answer", "worker", p.worker, "err", err)
+	}
+	p.failures++
+	return min(claimInterval<<min(p.failures, 10), maxClaimInterval)
+}
+
+// sleep waits and reports whether ctx is still alive.
+func sleep(ctx context.Context, wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return ctx.Err() == nil
 }
 
 // RunDeliveryWorker claims transport-neutral plans from core and executes only
-// the whitelisted Telegram operations validated by searchy.
+// the whitelisted Telegram operations validated by searchy. When ctx ends it
+// claims nothing more and finishes the delivery it has, see drainTimes.
+//
+// No file is sent twice without somebody asking for it. Core has every operation
+// recorded as "sending" before Telegram hears of it, and never hands out a job
+// with such an operation: it becomes delivery_unknown, which offers a button.
 func (h *Handlers) RunDeliveryWorker(ctx context.Context) {
 	if h.vido == nil || !h.vido.Ready() {
 		return
@@ -37,36 +98,24 @@ func (h *Handlers) RunDeliveryWorker(ctx context.Context) {
 	h.log.Info("vido delivery worker started", "worker", workerID)
 	defer h.log.Info("vido delivery worker stopped", "worker", workerID)
 
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	var failures outage
-	for {
-		delivery, err := h.vido.ClaimDelivery(ctx, workerID, 900)
-		if ctx.Err() != nil && delivery == nil {
-			return
-		}
-		if err == nil || delivery != nil {
-			failures = 0
-		}
-		if err != nil {
-			if failures.worthLogging() {
-				h.log.Warn("claim vido delivery failed", "consecutive_failures", int(failures), "err", err)
+	stages, release := newDrain(ctx)
+	defer release()
+	pace := claimPace{log: h.log, worker: "delivery"}
+	for ctx.Err() == nil {
+		// Not cancelled with ctx: core may have leased the job already, and
+		// then nobody would touch it for fifteen minutes.
+		delivery, err := h.vido.ClaimDelivery(context.WithoutCancel(ctx), workerID, 900)
+		switch {
+		case delivery != nil:
+			pace.next(nil)
+			if err != nil {
+				h.log.Warn("undecodable vido delivery plan", "job_id", delivery.JobID, "err", err)
+				h.rejectDelivery(stages, workerID, delivery.JobID)
+			} else {
+				h.deliverPlan(stages, workerID, delivery)
 			}
-			if delivery != nil {
-				rejectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if rejectErr := h.vido.RejectDelivery(rejectCtx, workerID, delivery.JobID, "invalid_delivery_plan"); rejectErr != nil {
-					h.log.Warn("reject undecodable vido plan failed", "job_id", delivery.JobID, "err", rejectErr)
-				}
-				cancel()
-			}
-		} else if delivery != nil {
-			h.deliverPlan(ctx, workerID, delivery)
-			continue
-		}
-		select {
-		case <-ctx.Done():
+		case ctx.Err() != nil || !sleep(ctx, pace.next(err)):
 			return
-		case <-ticker.C:
 		}
 	}
 }
@@ -80,57 +129,37 @@ func (h *Handlers) RunNotificationWorker(ctx context.Context) {
 	}
 	host, _ := os.Hostname()
 	workerID := fmt.Sprintf("%s:%d:notify", host, os.Getpid())
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	var failures outage
-	for {
-		n, err := h.vido.ClaimNotification(ctx, workerID, 120)
-		if ctx.Err() != nil {
+	stages, release := newDrain(ctx)
+	defer release()
+	pace := claimPace{log: h.log, worker: "notification"}
+	for ctx.Err() == nil {
+		n, err := h.vido.ClaimNotification(context.WithoutCancel(ctx), workerID, 120)
+		switch {
+		case n != nil:
+			pace.next(nil)
+			h.settleNotification(stages, workerID, n)
+		case ctx.Err() != nil || !sleep(ctx, pace.next(err)):
 			return
-		}
-		if err == nil {
-			failures = 0
-		} else if failures.worthLogging() {
-			h.log.Warn("claim vido notification failed", "consecutive_failures", int(failures), "err", err)
-		}
-		if n != nil {
-			err := h.deliverNotification(ctx, n)
-			if err != nil {
-				h.log.Warn("deliver vido notification failed", "job_id", n.JobID, "status", n.Status, "err", err)
-			}
-			if err == nil || undeliverable(err) {
-				if err := h.ackNotificationWithRetry(ctx, workerID, n); err != nil {
-					h.log.Warn("ack vido notification failed", "job_id", n.JobID, "err", err)
-				}
-			}
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
 		}
 	}
 }
 
-func (h *Handlers) ackNotificationWithRetry(ctx context.Context, workerID string, n *vidobridge.Notification) error {
-	var last error
-	for attempt := 0; attempt < 3; attempt++ {
-		ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		last = h.vido.AckNotification(ackCtx, workerID, n.JobID, n.Status)
-		cancel()
-		if last == nil {
-			return nil
-		}
-		if attempt < 2 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt+1) * time.Second):
-			}
+func (h *Handlers) settleNotification(stages drain, workerID string, n *vidobridge.Notification) {
+	if stages.begin.Err() != nil {
+		return // the next process gets it in two minutes
+	}
+	err := h.deliverNotification(stages.send, n)
+	if err != nil {
+		h.log.Warn("deliver vido notification failed", "job_id", n.JobID, "status", n.Status, "err", err)
+		if !undeliverable(err) {
+			return
 		}
 	}
-	return last
+	if err := retryBridgeCommit(stages.record, commitRetries, func(ctx context.Context) error {
+		return h.vido.AckNotification(ctx, workerID, n.JobID, n.Status)
+	}); err != nil {
+		h.log.Warn("ack vido notification failed", "job_id", n.JobID, "err", err)
+	}
 }
 
 var errNoRetryContext = errors.New("delivery_unknown notification is missing retry context")
@@ -164,17 +193,22 @@ func (h *Handlers) deliverNotification(ctx context.Context, n *vidobridge.Notifi
 	return err
 }
 
-func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *vidobridge.Delivery) {
+func (h *Handlers) rejectDelivery(stages drain, workerID string, jobID int64) {
+	if err := retryBridgeCommit(stages.record, commitRetries, func(ctx context.Context) error {
+		return h.vido.RejectDelivery(ctx, workerID, jobID, "invalid_delivery_plan")
+	}); err != nil {
+		h.log.Warn("reject vido delivery plan failed", "job_id", jobID, "err", err)
+	}
+}
+
+func (h *Handlers) deliverPlan(stages drain, workerID string, delivery *vidobridge.Delivery) {
 	if err := vidobridge.ValidatePlan(delivery.Plan, delivery.JobID, h.sharedCacheRoot); err != nil {
 		h.log.Warn("rejected vido delivery plan", "job_id", delivery.JobID, "err", err)
-		if rejectErr := h.vido.RejectDelivery(ctx, workerID, delivery.JobID, "invalid_delivery_plan"); rejectErr != nil {
-			h.log.Warn("record rejected vido plan failed", "job_id", delivery.JobID, "err", rejectErr)
-		}
+		h.rejectDelivery(stages, workerID, delivery.JobID)
 		return
 	}
-	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	stopHeartbeat := h.keepLease(stages.record, workerID, delivery.JobID, leaseRenewal)
 	defer stopHeartbeat()
-	go h.renewDeliveryLease(heartbeatCtx, workerID, delivery.JobID, leaseRenewal)
 
 	delivered := make(map[string]struct{}, len(delivery.DeliveredOps))
 	for _, id := range delivery.DeliveredOps {
@@ -185,26 +219,32 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 		if _, ok := delivered[op.OperationID]; ok {
 			continue
 		}
-		if ctx.Err() != nil {
-			return // nothing was sent: the job is claimed again once the lease ends
+		if stages.begin.Err() != nil {
+			// The bot is going down and nothing is being sent right now. A short
+			// lease lets the next process go on from this operation.
+			stopHeartbeat()
+			if err := h.vido.RenewDelivery(stages.record, workerID, delivery.JobID, handOverLease); err != nil {
+				h.log.Warn("hand over vido delivery failed", "job_id", delivery.JobID, "err", err)
+			}
+			return
 		}
-		if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+		if err := retryBridgeCommit(stages.record, commitRetries, func(ctx context.Context) error {
 			return h.vido.BeginOperation(ctx, workerID, delivery.JobID, op)
 		}); err != nil {
 			h.log.Warn("begin vido Telegram operation failed", "job_id", delivery.JobID, "operation", op.OperationID, "err", err)
 			return
 		}
-		messages, err := h.sendOperation(ctx, delivery, op)
+		messages, err := h.sendOperation(stages.send, delivery, op)
 		if err != nil {
 			if sources := invalidFileIDSources(op, err); len(sources) > 0 {
 				for _, source := range sources {
-					_ = h.vido.InvalidateFileRef(ctx, source)
+					_ = h.vido.InvalidateFileRef(stages.record, source)
 				}
-				h.failOperation(ctx, workerID, delivery.JobID, op, "invalid_file_id", false)
+				h.failOperation(stages.record, workerID, delivery.JobID, op, "invalid_file_id", false)
 				return
 			}
 			unknown := !telegramDefiniteFailure(err)
-			h.failOperation(ctx, workerID, delivery.JobID, op, deliveryErrorReason(err), unknown)
+			h.failOperation(stages.record, workerID, delivery.JobID, op, deliveryErrorReason(err), unknown)
 			h.log.Warn("vido Telegram operation failed", "job_id", delivery.JobID, "operation", op.OperationID, "unknown", unknown, "err", err)
 			return
 		}
@@ -214,7 +254,7 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 		if len(messages) > 0 {
 			messageID = int(messages[0].MessageID)
 		}
-		if err := h.ackOperationWithRetry(ctx, workerID, delivery.JobID, op, messageID, refs); err != nil {
+		if err := h.ackOperationWithRetry(stages.record, workerID, delivery.JobID, op, messageID, refs); err != nil {
 			h.log.Warn("ack vido operation failed", "job_id", delivery.JobID, "operation", op.OperationID, "err", err)
 			// begin_searchy_operation durably recorded "sending" before Telegram.
 			// If ACK did not commit, lease recovery turns it into delivery_unknown;
@@ -223,33 +263,39 @@ func (h *Handlers) deliverPlan(ctx context.Context, workerID string, delivery *v
 			return
 		}
 	}
-	if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
+	if err := retryBridgeCommit(stages.record, commitRetries, func(ctx context.Context) error {
 		return h.vido.FinishDelivery(ctx, workerID, delivery.JobID)
 	}); err != nil {
 		h.log.Warn("finish vido delivery failed", "job_id", delivery.JobID, "err", err)
 	}
 }
 
-// leaseRenewal is well under the fifteen minutes a lease lasts, so several
-// renewals can fail before it runs out.
-const leaseRenewal = time.Minute
+const (
+	// leaseRenewal is well under the fifteen minutes a lease lasts, so several
+	// renewals can fail before it runs out.
+	leaseRenewal = time.Minute
+	// handOverLease is the shortest lease core gives, in seconds.
+	handOverLease = 30
+)
 
-func (h *Handlers) renewDeliveryLease(ctx context.Context, workerID string, jobID int64, every time.Duration) {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			renewCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := h.vido.RenewDelivery(renewCtx, workerID, jobID, 900)
-			cancel()
-			if err != nil {
-				// Keep going: an upload can outlast a restart of the database.
+// keepLease renews the lease of a job until the returned stop is called. stop
+// waits for a renewal under way instead of cancelling it: core could still carry
+// that one out, after the lease was set to something else.
+func (h *Handlers) keepLease(ctx context.Context, workerID string, jobID int64, every time.Duration) (stop func()) {
+	wanted, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for sleep(wanted, every) {
+			// A failure does not end it: an upload can outlast a restart of core.
+			if err := h.vido.RenewDelivery(ctx, workerID, jobID, 900); err != nil && ctx.Err() == nil {
 				h.log.Warn("renew vido delivery lease failed", "job_id", jobID, "err", err)
 			}
 		}
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 
@@ -260,8 +306,7 @@ func (h *Handlers) ackOperationWithRetry(ctx context.Context, workerID string, j
 }
 
 // failOperation records that an operation did not go through. Without the record
-// the user learns of it only when the lease runs out, fifteen minutes later, so
-// it is written during a shutdown as well.
+// the user learns of it only when the lease runs out, fifteen minutes later.
 func (h *Handlers) failOperation(ctx context.Context, workerID string, jobID int64, op vidobridge.Operation, reason string, unknown bool) {
 	if err := retryBridgeCommit(ctx, commitRetries, func(ctx context.Context) error {
 		return h.vido.FailOperation(ctx, workerID, jobID, op, reason, unknown)
@@ -273,6 +318,8 @@ func (h *Handlers) failOperation(ctx context.Context, workerID string, jobID int
 // commitRetries are the waits between attempts to record a delivery step.
 var commitRetries = []time.Duration{time.Second, 2 * time.Second}
 
+// retryBridgeCommit records something that has already happened, so ctx is the
+// record stage of a drain and not the bot's own context.
 func retryBridgeCommit(
 	ctx context.Context,
 	retryDelays []time.Duration,
@@ -280,7 +327,7 @@ func retryBridgeCommit(
 ) error {
 	var last error
 	for attempt := 0; ; attempt++ {
-		commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		last = commit(commitCtx)
 		cancel()
 		if last == nil {
@@ -289,10 +336,8 @@ func retryBridgeCommit(
 		if attempt >= len(retryDelays) {
 			return last
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(retryDelays[attempt]):
+		if !sleep(ctx, retryDelays[attempt]) {
+			return last
 		}
 	}
 }
@@ -362,10 +407,8 @@ func (h *Handlers) sendOperation(ctx context.Context, delivery *vidobridge.Deliv
 			wait = time.Second
 		}
 		h.log.Info("Telegram rate limit", "job_id", delivery.JobID, "operation", op.OperationID, "retry_after", wait.String())
-		select {
-		case <-ctx.Done():
+		if !sleep(ctx, wait) {
 			return nil, ctx.Err()
-		case <-time.After(wait):
 		}
 	}
 }
