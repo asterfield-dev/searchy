@@ -514,3 +514,50 @@ func TestNothingFoundFitsAMessageWhateverWasTyped(t *testing.T) {
 		t.Fatalf("reply has %d characters", n)
 	}
 }
+
+// deadlines records how long each call to Telegram was given.
+type deadlines struct {
+	mu    sync.Mutex
+	given map[string]time.Duration
+}
+
+func (d *deadlines) RoundTrip(r *http.Request) (*http.Response, error) {
+	if deadline, ok := r.Context().Deadline(); ok {
+		d.mu.Lock()
+		d.given[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]] = time.Until(deadline)
+		d.mu.Unlock()
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// cmd/bot gives calls with a file ten minutes, which a large video needs. A
+// photo that hung used to hold its worker, and the user, for as long.
+func TestPhotosHaveATimeLimitOfTheirOwn(t *testing.T) {
+	covers := newCoverServer(t, nil)
+	h, _ := newGridHandlers(t)
+	api := telegramTestServer(t, func(string, map[string]string) {})
+	defer api.Close()
+	seen := &deadlines{given: make(map[string]time.Duration)}
+	h.api = tg.New(testToken, tg.WithAPIBase(api.URL), tg.WithUploadTimeout(10*time.Minute), tg.WithHTTPClient(&http.Client{Transport: seen}))
+	check := func(step, method string) {
+		t.Helper()
+		seen.mu.Lock()
+		defer seen.mu.Unlock()
+		if given := seen.given[method]; given <= 0 || given > 30*time.Second {
+			t.Errorf("%s: %s may take %v, want at most 30s", step, method, given)
+		}
+		delete(seen.given, method)
+	}
+
+	sess := newGridSession(context.Background(), covers.images(gridPageSize+1), "en")
+	h.grids.Add("tok", sess)
+	h.sendGrid(context.Background(), 42, 0, "tok", sess)
+	check("first page", "sendPhoto")
+	h.editGridPage(context.Background(), 42, 10, 0, "tok", sess, 1)
+	check("next page", "editMessageMedia")
+	h.sendGridPick(context.Background(), 42, 0, sess, 0, &tg.User{ID: 7})
+	check("picked image", "sendPhoto")
+	video := search.MediaResult{Category: search.CatVideo, ThumbURL: covers.URL + "/cover", PageURL: "https://video.example.com/1"}
+	h.sendGridPick(context.Background(), 42, 0, newGridSession(context.Background(), []search.MediaResult{video}, "en"), 0, &tg.User{ID: 7})
+	check("video card", "sendPhoto")
+}
