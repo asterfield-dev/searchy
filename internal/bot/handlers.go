@@ -201,12 +201,13 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		return
 	}
 
-	downloadURLs := h.inlineDownloadURLs(dctx, &iq.From, page.Results)
+	results := inlineReady(page.Results)
+	downloadURLs := h.inlineDownloadURLs(dctx, &iq.From, results)
 	if dctx.Err() != nil {
 		return
 	}
-	inline := buildInlineResults(page.Results, lang, downloadURLs)
-	h.cacheMeta(page.Results) // so chosen_inline_result can record what was sent
+	inline := buildInlineResults(results, lang, downloadURLs)
+	h.cacheMeta(results) // so chosen_inline_result can record what was sent
 	h.log.Info("inline", "continuation", iq.Offset != "", "results", len(inline), "degraded", page.Degraded, "ms", time.Since(start).Milliseconds())
 
 	if iq.Offset == "" {

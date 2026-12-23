@@ -9,7 +9,9 @@ import (
 	"searchy/internal/search"
 )
 
-// buildInlineResults maps normalized media results to Telegram inline results.
+// buildInlineResults maps results that passed inlineReady to Telegram inline
+// results. The picker shows the light tile; the full picture is only fetched for
+// the one that gets sent.
 //
 //   - Images -> InlineQueryResultPhoto (origin JPEG URL), no caption.
 //   - Videos -> InlineQueryResultPhoto of the COVER (thumbnail), with the watch
@@ -23,18 +25,22 @@ func buildInlineResults(results []search.MediaResult, lang string, downloadURLs 
 		case search.CatImage:
 			// No caption on images — the photo speaks for itself. Title shows only
 			// in the inline picker, never on the sent message.
-			out = append(out, tg.InlineQueryResultPhoto{
+			card := tg.InlineQueryResultPhoto{
 				ID:           r.ID,
 				PhotoURL:     r.MediaURL,
-				ThumbnailURL: r.ThumbURL,
+				ThumbnailURL: r.Tile(),
 				Title:        r.Title,
-			})
+			}
+			if r.Width > 0 && r.Height > 0 {
+				card.PhotoWidth, card.PhotoHeight = r.Width, r.Height
+			}
+			out = append(out, card)
 
 		case search.CatVideo:
 			out = append(out, tg.InlineQueryResultPhoto{
 				ID:           r.ID,
 				PhotoURL:     r.ThumbURL, // the cover
-				ThumbnailURL: r.ThumbURL,
+				ThumbnailURL: r.Tile(),
 				Title:        r.Title,
 				Description:  metaLine(r),
 				Caption:      videoCaption(r),
