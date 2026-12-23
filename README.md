@@ -202,6 +202,7 @@ off. Compose also needs `SEARXNG_SECRET`.
 | `INLINE_CACHE_TIME` | no | `60` | `answerInlineQuery` `cache_time` (seconds); keep it below `CACHE_TTL` |
 | `WORKERS` | no | `32` | Update worker pool size |
 | `HEALTH_ADDR` | no | `:8081` | Health endpoint listen address |
+| `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn` or `error`; `debug` adds a line per source call, never the query |
 
 ### Search
 
