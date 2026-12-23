@@ -41,7 +41,7 @@ func Rank(query string, candidates []search.MediaResult, limit int) []search.Med
 				old.Title = r.Title
 			}
 			if quality(r) > quality(old) {
-				old.MediaURL, old.ThumbURL = r.MediaURL, r.ThumbURL
+				old.MediaURL, old.ThumbURL, old.TileURL = r.MediaURL, r.ThumbURL, r.TileURL
 				old.Width, old.Height = r.Width, r.Height
 			}
 			if old.DurationSec == 0 {

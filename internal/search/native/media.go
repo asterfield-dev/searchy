@@ -134,6 +134,55 @@ func bingSignedCopy(u *url.URL) bool {
 	return ext == ".jpg" || ext == ".jpeg"
 }
 
+// tileWidth is the width of a picker tile. A tile is about 100dp high, 275 to
+// 300 pixels on a phone. For 24 previews the mean was 10 KB at 240 pixels, 18 KB
+// at 320 and 22 KB at 360, against 42 KB in full: 320 more than halves the download
+// and 240 would be enlarged almost twice.
+const tileWidth = "320"
+
+// tileURL returns a lighter JPEG of the same picture and shape, or "" when the
+// provider is not known to have one.
+func tileURL(thumb string) string {
+	if photoURL(thumb) == "" {
+		return ""
+	}
+	u, err := url.Parse(thumb)
+	if err != nil {
+		return ""
+	}
+	switch host := strings.ToLower(u.Hostname()); {
+	case bingThumbnail(u):
+		for key := range u.Query() {
+			// Already sized, possibly cropped: a second width could distort it.
+			if strings.EqualFold(key, "w") || strings.EqualFold(key, "h") {
+				return ""
+			}
+		}
+		// Bing scales by width, keeps the shape and never enlarges.
+		if u.RawQuery != "" {
+			u.RawQuery += "&"
+		}
+		u.RawQuery += "w=" + tileWidth
+		return u.String()
+	case host == "i.ytimg.com":
+		// mqdefault exists for every video and is 16:9 like these two covers.
+		// hqdefault is 4:3 and has no smaller copy of that shape worth showing.
+		dir, name := path.Split(u.Path)
+		if strings.HasPrefix(dir, "/vi/") && (name == "maxresdefault.jpg" || name == "hq720.jpg") {
+			return "https://i.ytimg.com" + dir + "mqdefault.jpg"
+		}
+	case host == "thumb.wikimedia.org":
+		// Wikimedia serves only fixed widths; 330 is the one nearest to a tile.
+		// A 1280 thumb proves that the original is wide enough for it.
+		address, _, _ := strings.Cut(thumb, "?")
+		slash := strings.LastIndex(address, "/")
+		if name, ok := strings.CutPrefix(address[slash+1:], "1280px-"); ok && strings.Contains(address, "/thumb/") {
+			return address[:slash+1] + "330px-" + name
+		}
+	}
+	return ""
+}
+
 func resultID(category search.Category, raw string) string {
 	identity := canonicalURL(raw)
 	if category == search.CatVideo {
@@ -275,7 +324,7 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 	u, _ := url.Parse(page)
 	return search.MediaResult{
 		Category: category, ID: resultID(category, key), Title: title,
-		MediaURL: media, ThumbURL: thumb, PageURL: page, Author: u.Hostname(),
+		MediaURL: media, ThumbURL: thumb, TileURL: tileURL(thumb), PageURL: page, Author: u.Hostname(),
 		Engine: engine, Engines: []string{engine}, SourceOrder: max(order, 0),
 		Width: max(width, 0), Height: max(height, 0), Pool: search.PoolCore,
 	}, true

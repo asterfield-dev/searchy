@@ -12,8 +12,6 @@ import (
 	"searchy/internal/search"
 )
 
-const wikiBusyBody = `{"error":{"code":"cirrussearch-too-busy-error","info":"Search is currently too busy. Please try again later."},"servedby":"mw"}`
-
 func answer(status int, body string, header ...string) func(*http.Request) (*http.Response, error) {
 	return func(r *http.Request) (*http.Response, error) {
 		if r.URL.Hostname() == "duckduckgo.com" && r.URL.Path == "/" {
@@ -97,7 +95,7 @@ func TestRefusalsPauseTheSourceForABoundedTime(t *testing.T) {
 		{"Bing asks for a second", "Bing images", 429, "", "1", shortestPause},
 		{"Bing 503 with a time", "Bing images", 503, "", "60", time.Minute},
 		{"Wikimedia 429", "Wikimedia", 429, "", "", time.Minute},
-		{"Wikimedia too busy", "Wikimedia", 200, wikiBusyBody, "", time.Minute},
+		{"Wikimedia too busy", "Wikimedia", 200, fixture(t, "wikimedia_busy.json"), "", time.Minute},
 		{"Wikimedia rate limit", "Wikimedia", 200, `{"error":{"code":"ratelimited"}}`, "", time.Minute},
 		{"Wikimedia lagging", "Wikimedia", 200, `{"error":{"code":"maxlag"}}`, "", time.Minute},
 		{"Wikimedia asks for a day", "Wikimedia", 503, "", "86400", 5 * time.Minute},

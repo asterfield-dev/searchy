@@ -57,7 +57,7 @@ func (f fallback) SearchPage(ctx context.Context, request search.PageRequest) (s
 			continue
 		}
 		r.ID = normalized.ID
-		r.MediaURL, r.ThumbURL = normalized.MediaURL, normalized.ThumbURL
+		r.MediaURL, r.ThumbURL, r.TileURL = normalized.MediaURL, normalized.ThumbURL, normalized.TileURL
 		r.Width, r.Height = normalized.Width, normalized.Height
 		r.Engines = slices.Clone(r.Engines)
 		r.Positions = slices.Clone(r.Positions)

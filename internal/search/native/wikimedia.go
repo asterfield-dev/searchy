@@ -76,6 +76,8 @@ type wikiPage struct {
 		Description string `json:"descriptionurl"`
 		Width       int    `json:"width"`
 		Height      int    `json:"height"`
+		ThumbWidth  int    `json:"thumbwidth"`
+		ThumbHeight int    `json:"thumbheight"`
 		Size        int64  `json:"size"`
 		MIME        string `json:"mime"`
 		ThumbMIME   string `json:"thumbmime"`
@@ -160,7 +162,9 @@ func parseWikimedia(body []byte, engine string, offset int) (search.SourcePage, 
 		}
 		if image.Size > 5<<20 && r.MediaURL == original {
 			r.MediaURL = r.ThumbURL
-			r.Width, r.Height = 0, 0
+		}
+		if r.MediaURL != original {
+			r.Width, r.Height = max(image.ThumbWidth, 0), max(image.ThumbHeight, 0)
 		}
 		if validHTTPS(image.URL) {
 			r.ID = resultID(search.CatImage, image.URL)
