@@ -676,9 +676,7 @@ func TestDuckChallengePausesOnlyThatCategory(t *testing.T) {
 		t.Fatalf("videos paused with images: err=%v calls=%d", err, videoCalls.Load())
 	}
 	duck := images.(*duckSource)
-	duck.mu.Lock()
-	duck.pausedUntil = time.Now().Add(-time.Second)
-	duck.mu.Unlock()
+	duck.pause.until = time.Now().Add(-time.Second)
 	if _, err := images.SearchSource(context.Background(), request); !errors.Is(err, search.ErrSourcePaused) || imageCalls.Load() != 2 {
 		t.Fatalf("expired pause did not retry: err=%v calls=%d", err, imageCalls.Load())
 	}

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"searchy/internal/search"
 )
@@ -16,10 +17,21 @@ type bing struct {
 	http     *fetcher
 	safe     int
 	category search.Category
+	pause    pause
+}
+
+func newBing(h *fetcher, safe int, category search.Category) *bing {
+	// Bing is the main source, so it stays off only long enough to let a burst
+	// pass, and no Retry-After can silence it for more than two minutes.
+	return &bing{http: h, safe: safe, category: category, pause: pause{usual: 30 * time.Second, longest: 2 * time.Minute}}
 }
 
 func (b *bing) Name() string              { return "Bing " + string(b.category) }
 func (b *bing) Category() search.Category { return b.category }
+
+// SearchesAhead reports that Bing tolerates requests for guessed queries. The
+// other sources refuse service after a handful, so they do not implement it.
+func (b *bing) SearchesAhead() bool { return true }
 
 var (
 	bingImageAttributes = regexp.MustCompile(`(?is)\bm\s*=\s*(?:"([^"]+)"|'([^']+)')`)
@@ -28,6 +40,9 @@ var (
 )
 
 func (b *bing) SearchSource(ctx context.Context, request search.SourceRequest) (search.SourcePage, error) {
+	if b.pause.active() {
+		return search.SourcePage{}, search.ErrSourcePaused
+	}
 	first, err := numericCursor(request.Cursor, 1)
 	if err != nil {
 		return search.SourcePage{}, err
@@ -51,7 +66,7 @@ func (b *bing) SearchSource(ctx context.Context, request search.SourceRequest) (
 	}
 	body, err := b.http.get(ctx, "https://www.bing.com"+endpoint+"?"+params.Encode(), l.acceptLanguage(), "")
 	if err != nil {
-		return search.SourcePage{}, err
+		return search.SourcePage{}, b.pause.after(err)
 	}
 	results, consumed, rawCount, degraded, err := parseBing(body, b.category, b.Name(), first-1)
 	if err != nil {
