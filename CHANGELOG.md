@@ -66,8 +66,8 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 - The bot starts without waiting for its databases and keeps trying to connect.
   A database that came up after the bot, as after a host reboot, used to stay off
   until the next restart.
-- On SIGTERM the bot finishes the vido delivery in progress, for up to 20
-  seconds. The compose files allow 30.
+- On SIGTERM the bot gives the vido delivery in progress 12 seconds to finish and
+  hands over what it has not started. The compose files allow 30 seconds in all.
 
 ### Fixed
 

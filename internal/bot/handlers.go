@@ -199,7 +199,9 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		Query: q, Categories: cats, Language: search.SearchLanguage(lang),
 		Offset: iq.Offset, UserID: iq.From.ID, Scope: "inline", Limit: min(h.maxResults, 24),
 	}
-	if h.ahead != nil && !continuation {
+	// It takes no context, so a query replaced by a newer one must not get here:
+	// it would replace the guesses made for the newer one.
+	if h.ahead != nil && !continuation && dctx.Err() == nil {
 		h.ahead.SearchAhead(request) // returns at once; the backend decides whether to act
 	}
 	sctx, cancel := context.WithTimeout(dctx, h.requestTimeout)
