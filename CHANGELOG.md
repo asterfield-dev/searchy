@@ -95,6 +95,9 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
   moment of connecting. A search result pointing at a private address, or at a
   name that resolves to one, could make the bot send a request inside its own
   network.
+- Go moves from 1.26.11 to 1.26.12, which fixes excessive memory use while
+  decoding JSON (GO-2026-7038) and three faults in `net/http` (GO-2026-7049,
+  GO-2026-7051, GO-2026-7052).
 
 ### Known Limitations
 
