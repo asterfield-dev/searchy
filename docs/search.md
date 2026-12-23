@@ -352,7 +352,7 @@ SearXNG interleave with the current SearXNG aggregator, without native retrieval
 
 The report separates exact, rare and multilingual groups and includes keyword
 relevance@10, discovery count@20, host diversity, usable HTTPS ratio, empty
-count, failed/degraded counts, p50, p90 and maximum latency. Keyword relevance is a title-matching heuristic,
+count, failed/degraded counts, median, p90, p95 and maximum latency. Keyword relevance is a title-matching heuristic,
 not an assessment of actual visual relevance. Native case reports also expose
 degraded status and whether a later page is available. Run without
 `-summary-only` to inspect top-ten titles and media/source URLs; actual Telegram paging, image delivery
