@@ -92,7 +92,8 @@ func TestBingFixtureParsingAndExactOffsets(t *testing.T) {
 
 func TestBingVideoUsesJPEGCoverAndWatchPage(t *testing.T) {
 	body := []byte(`<div class="vrhdata" vrhm='{"murl":"https://www.youtube.com/watch?v=abc","vt":"Panda","du":"1:23"}'></div><img class="rms" data-src-hq="https://tse1.mm.bing.net/th?id=OVP.abc&amp;pid=2.1">`)
-	results, _, _, degraded, err := parseBing(body, search.CatVideo, "Bing videos", 0)
+	page, err := parseBing(body, search.CatVideo, "Bing videos", 1)
+	results, degraded := page.Results, page.Degraded
 	if err != nil || degraded || len(results) != 1 || results[0].PageURL != "https://www.youtube.com/watch?v=abc" || results[0].DurationSec != 83 || results[0].ThumbURL != "https://tse1.mm.bing.net/th?id=OVP.abc&pid=2.1" {
 		t.Fatalf("results=%+v degraded=%v err=%v", results, degraded, err)
 	}

@@ -70,7 +70,7 @@ func photoURL(raw string) string {
 		return raw
 	}
 	host := strings.ToLower(u.Hostname())
-	if bingThumbnail(u) {
+	if bingThumbnail(u) || bingSignedCopy(u) {
 		return raw
 	}
 	if strings.HasSuffix(host, ".ytimg.com") || host == "i.ytimg.com" {
@@ -112,6 +112,26 @@ func bingThumbnail(u *url.URL) bool {
 	}
 	id, ok := strings.CutPrefix(u.Path, "/th/id/")
 	return ok && id != "" && !strings.Contains(id, "/")
+}
+
+// bingSignedCopy matches Bing's copy of an http original, and only when that
+// original is a JPEG: /th/id/R.<md5>?riu=<original>&ehk=<signature>&pid=ImgRaw.
+// Copies without a signature mostly answer 404.
+func bingSignedCopy(u *url.URL) bool {
+	hash, ok := strings.CutPrefix(u.Path, "/th/id/R.")
+	if !ok || len(hash) != 32 || strings.Trim(hash, "0123456789abcdef") != "" || strings.ToLower(u.Host) != "th.bing.com" {
+		return false
+	}
+	q := u.Query()
+	if q.Get("pid") != "ImgRaw" || q.Get("ehk") == "" || q.Has("w") || q.Has("h") {
+		return false
+	}
+	original, err := url.Parse(q.Get("riu"))
+	if err != nil || original.Host == "" || (original.Scheme != "http" && original.Scheme != "https") {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(original.Path))
+	return ext == ".jpg" || ext == ".jpeg"
 }
 
 func resultID(category search.Category, raw string) string {
@@ -193,6 +213,9 @@ func photoGeometry(width, height int) bool {
 }
 
 func mediaResult(category search.Category, engine, title, original, thumb, page string, order, width, height int) (search.MediaResult, bool) {
+	// Providers quote some addresses with raw spaces, such as the search pages
+	// of photo stocks. They are valid once encoded.
+	page = strings.ReplaceAll(page, " ", "%20")
 	originalPhoto := ""
 	if category == search.CatImage {
 		if photoGeometry(width, height) {
@@ -210,7 +233,7 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 		return search.MediaResult{}, false
 	}
 	media := thumb
-	key := original
+	key := strings.ReplaceAll(original, " ", "%20")
 	if category == search.CatVideo {
 		key = page
 	} else if category == search.CatImage {
@@ -226,7 +249,13 @@ func mediaResult(category search.Category, engine, title, original, thumb, page 
 		return search.MediaResult{}, false
 	}
 	if !validHTTPS(key) {
-		key = media
+		// An http original cannot be sent but still identifies the picture,
+		// while the preview's host changes from one answer to the next.
+		if rest, ok := strings.CutPrefix(key, "http://"); ok && validHTTPS("https://"+rest) {
+			key = "https://" + rest
+		} else {
+			key = media
+		}
 	}
 	title = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || r == '\ue000' || r == '\ue001' {

@@ -101,7 +101,8 @@ func TestVideoIdentityPreservesUnknownPlatformAndRouteParameters(t *testing.T) {
 
 func TestYouTubeVideoConsensusAcrossBingAndDuckDuckGo(t *testing.T) {
 	const watch = "https://www.youtube.com/watch?v=abcdefghijk"
-	bingResults, _, _, _, err := parseBing([]byte(`<div vrhm='{"murl":"`+watch+`","vt":"fixture","thid":"OVP.fixture"}'></div>`), search.CatVideo, "Bing videos", 0)
+	bingPage, err := parseBing([]byte(`<div vrhm='{"murl":"`+watch+`","vt":"fixture","thid":"OVP.fixture"}'></div>`), search.CatVideo, "Bing videos", 1)
+	bingResults := bingPage.Results
 	if err != nil || len(bingResults) != 1 {
 		t.Fatalf("Bing fixture=%+v err=%v", bingResults, err)
 	}
