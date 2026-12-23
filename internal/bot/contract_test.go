@@ -151,3 +151,34 @@ func TestInlineAnswerUsesTilesAndKnownSizes(t *testing.T) {
 		}
 	}
 }
+
+// Nobody has checked the original, and Telegram sends nothing at all when a
+// photo does not load. It stays out of the answer even when there is no other
+// picture.
+func TestInlineAnswerNeverUsesTheUncheckedOriginal(t *testing.T) {
+	preview := search.MediaResult{
+		ID: "preview", Category: search.CatImage, PageURL: "https://example.com/1",
+		MediaURL: "https://media.example.com/a.jpg", ThumbURL: "https://media.example.com/thumb.jpg",
+		OriginalURL: "https://unchecked.example.org/full.jpg", OriginalWidth: 4000, OriginalHeight: 3000,
+	}
+	only := preview
+	only.ID, only.MediaURL, only.ThumbURL = "only", "", ""
+	video := preview
+	video.ID, video.Category = "video", search.CatVideo
+
+	h, calls := newSearchTestHandlers(t, Options{Backend: backendFunc(func(context.Context, search.PageRequest) (search.Page, error) {
+		return search.Page{Results: []search.MediaResult{preview, only, video}}, nil
+	})})
+	h.onInline(context.Background(), 1, &tg.InlineQuery{ID: "q", Query: "cats", From: tg.User{ID: 7}})
+	answer := receiveTelegramCall(t, calls, "answerInlineQuery")
+	if strings.Contains(answer["results"], "unchecked.example.org") {
+		t.Errorf("the original is in the answer: %s", answer["results"])
+	}
+	cards := inlineResults(t, answer)
+	if len(cards) != 2 || cards[0]["photo_url"] != preview.MediaURL || cards[1]["photo_url"] != video.ThumbURL {
+		t.Fatalf("cards = %v", cards)
+	}
+	if cards[0]["photo_width"] != nil {
+		t.Errorf("the preview is announced with the size of the original: %v", cards[0])
+	}
+}

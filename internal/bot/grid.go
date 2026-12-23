@@ -33,8 +33,16 @@ const (
 	// message, which a pasted wall of text would exceed.
 	maxEchoedQuery = 200
 
-	// pickDeadline bounds the downloads behind one picked item.
-	pickDeadline = 8 * time.Second
+	// pickDeadline bounds the downloads behind one picked item, all of them
+	// together. originalDeadline is the part an unchecked original may use.
+	//
+	// The previews are downloaded alongside, so when the original's time is up
+	// one of them goes out at once: a dead host costs four seconds, not eight.
+	// Four seconds carry five megabytes at 10 Mbit/s, which is most originals. A
+	// host slower than that leaves the user looking at nothing for a gain they
+	// may not notice. The rest is for the preview of a slow connection.
+	pickDeadline     = 8 * time.Second
+	originalDeadline = 4 * time.Second
 	// bindTimeout bounds tying a download button to the message that carries it.
 	bindTimeout = 5 * time.Second
 )
@@ -191,17 +199,44 @@ func (h *Handlers) announce(ctx context.Context, chatID int64, threadID int, act
 
 var errNoPicture = errors.New("no picture could be downloaded")
 
-// sendBestPhoto sends the first of urls that can be downloaded and that Telegram
-// takes. All of them are fetched at once: the later ones are light, and a dead
-// original should not cost its timeout and then another download.
-func (h *Handlers) sendBestPhoto(ctx context.Context, chatID int64, urls []string, opts tg.CaptionOptions) (tg.Message, error) {
-	fetchCtx, cancel := context.WithTimeout(ctx, pickDeadline)
+// photoSource is one place to get a picked picture from, and how long the
+// download may take.
+type photoSource struct {
+	url    string
+	within time.Duration
+}
+
+// imageSources lists where a picked image can come from, the best first. The
+// original is unchecked: its host may be dead, slow or serve something else.
+func imageSources(r search.MediaResult) []photoSource {
+	original := r.OriginalURL
+	if r.OriginalWidth > 0 && r.OriginalHeight > 0 && !photoFits(r.OriginalWidth, r.OriginalHeight) {
+		original = "" // Telegram would refuse it after a download of megabytes
+	}
+	var sources []photoSource
+	for _, url := range distinctURLs(original, r.MediaURL, r.ThumbURL) {
+		within := pickDeadline
+		if url == original {
+			within = originalDeadline
+		}
+		sources = append(sources, photoSource{url, within})
+	}
+	return sources
+}
+
+// sendBestPhoto sends the first of the pictures that can be downloaded and that
+// Telegram takes. All of them are fetched at once: the later ones are light, and
+// a dead original should not cost its time and then another download.
+func (h *Handlers) sendBestPhoto(ctx context.Context, chatID int64, sources []photoSource, opts tg.CaptionOptions) (tg.Message, error) {
+	allCtx, cancel := context.WithTimeout(ctx, pickDeadline)
 	defer cancel()
-	pictures := make([]chan []byte, len(urls))
-	for i, url := range urls {
+	pictures := make([]chan []byte, len(sources))
+	for i, source := range sources {
 		pictures[i] = make(chan []byte, 1)
 		go func() {
-			data, _ := h.media.fetch(fetchCtx, url, maxPhotoBytes)
+			fetchCtx, cancel := context.WithTimeout(allCtx, source.within)
+			defer cancel()
+			data, _ := h.media.fetch(fetchCtx, source.url, maxPhotoBytes)
 			pictures[i] <- data
 		}()
 	}
@@ -251,7 +286,7 @@ func (h *Handlers) sendGridPick(ctx context.Context, chatID int64, threadID int,
 	if r.Category == search.CatVideo {
 		err = h.sendVideoCard(ctx, chatID, threadID, sess.lang, r, user)
 	} else {
-		_, err = h.sendBestPhoto(ctx, chatID, distinctURLs(r.MediaURL, r.ThumbURL, r.TileURL), tg.CaptionOptions{ThreadID: threadID})
+		_, err = h.sendBestPhoto(ctx, chatID, imageSources(r), tg.CaptionOptions{ThreadID: threadID})
 	}
 	if ctx.Err() != nil {
 		return
@@ -272,7 +307,11 @@ func (h *Handlers) sendVideoCard(ctx context.Context, chatID int64, threadID int
 	} else if h.vido != nil && ctx.Err() == nil {
 		h.log.Warn("vido card intent unavailable", "err", err)
 	}
-	sent, err := h.sendBestPhoto(ctx, chatID, distinctURLs(r.ThumbURL, r.TileURL), tg.CaptionOptions{
+	var covers []photoSource
+	for _, url := range distinctURLs(r.ThumbURL, r.TileURL) {
+		covers = append(covers, photoSource{url, pickDeadline})
+	}
+	sent, err := h.sendBestPhoto(ctx, chatID, covers, tg.CaptionOptions{
 		ThreadID: threadID, Caption: videoCaption(r), Markup: videoButtons(r, lang, download),
 	})
 	if err != nil {

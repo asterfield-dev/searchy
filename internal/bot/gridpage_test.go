@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -60,7 +61,7 @@ func (s *coverServer) total() int {
 	return n
 }
 
-// images returns n results with a tile, a thumbnail and an original each.
+// images returns n results with a picture of every size.
 func (s *coverServer) images(n int) []search.MediaResult {
 	out := make([]search.MediaResult, n)
 	for i := range out {
@@ -68,7 +69,9 @@ func (s *coverServer) images(n int) []search.MediaResult {
 			ID: fmt.Sprint(i), Category: search.CatImage,
 			TileURL:  fmt.Sprintf("%s/tile/%d", s.URL, i),
 			ThumbURL: fmt.Sprintf("%s/thumb/%d", s.URL, i),
-			MediaURL: fmt.Sprintf("%s/original/%d", s.URL, i),
+			MediaURL: fmt.Sprintf("%s/media/%d", s.URL, i),
+
+			OriginalURL: fmt.Sprintf("%s/original/%d", s.URL, i), OriginalWidth: 4000, OriginalHeight: 3000,
 		}
 	}
 	return out
@@ -115,9 +118,9 @@ func TestGridNeverDownloadsOriginalsItCanAvoid(t *testing.T) {
 		t.Fatal("no page")
 	}
 	for path, want := range map[string]int{
-		"/tile/0": 1, "/thumb/0": 0, "/original/0": 0,
-		"/tile/1": 1, "/thumb/1": 1, "/original/1": 0, // a dead tile has a thumbnail behind it
-		"/original/2": 1, // nothing else to show
+		"/tile/0": 1, "/thumb/0": 0, "/media/0": 0, "/original/0": 0,
+		"/tile/1": 1, "/thumb/1": 1, "/media/1": 0, "/original/1": 0, // a dead tile has a thumbnail behind it
+		"/media/2": 1, "/original/2": 0, // nothing else to show
 	} {
 		if got := covers.count(path); got != want {
 			t.Errorf("%s was fetched %d times, want %d", path, got, want)
@@ -318,70 +321,74 @@ func TestGridCallbackIgnoresPagesThatDoNotExist(t *testing.T) {
 }
 
 func TestPickSendsTheBestPictureThereIs(t *testing.T) {
-	const refused = "Bad Request: PHOTO_INVALID_DIMENSIONS"
+	const tooBig = "Bad Request: PHOTO_INVALID_DIMENSIONS"
+	missing := func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
+	refuse := func(kinds ...string) func(string) (int, string) {
+		return func(photo string) (int, string) {
+			if slices.Contains(kinds, photo) {
+				return http.StatusBadRequest, tooBig
+			}
+			return http.StatusOK, ""
+		}
+	}
 	for _, tt := range []struct {
 		name     string
-		original func(w http.ResponseWriter)
+		change   func(r *search.MediaResult)
+		serve    map[string]func(w http.ResponseWriter) // by path, a picture otherwise
 		telegram func(photo string) (int, string)
 		want     []string // the pictures handed to Telegram, in order
 		failed   bool
 	}{
-		{name: "original", want: []string{"/original/0"}},
+		{name: "original", want: []string{"original"}},
+		{name: "no original", change: func(r *search.MediaResult) { r.OriginalURL = "" }, want: []string{"media"}},
+		{name: "dead original", serve: map[string]func(http.ResponseWriter){"original": missing}, want: []string{"media"}},
+		{name: "only the thumbnail lives", serve: map[string]func(http.ResponseWriter){"original": missing, "media": missing}, want: []string{"thumb"}},
 		{
-			name:     "dead original",
-			original: func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
-			want:     []string{"/thumb/0"},
+			name:   "original Telegram has no room for",
+			change: func(r *search.MediaResult) { r.OriginalWidth, r.OriginalHeight = 9000, 6000 },
+			want:   []string{"media"},
 		},
 		{
 			name: "original over the size limit",
-			original: func(w http.ResponseWriter) {
+			serve: map[string]func(http.ResponseWriter){"original": func(w http.ResponseWriter) {
 				w.Header().Set("Content-Type", "image/jpeg")
 				w.Header().Set("Content-Length", fmt.Sprint(maxPhotoBytes+1))
 				w.WriteHeader(http.StatusOK)
-			},
-			want: []string{"/thumb/0"},
+			}},
+			want: []string{"media"},
 		},
 		{
-			name: "original in a format Telegram does not know",
-			original: func(w http.ResponseWriter) {
-				w.Header().Set("Content-Type", "image/avif")
-				_, _ = w.Write([]byte("not a picture"))
-			},
-			want: []string{"/thumb/0"},
+			name: "original that is no picture",
+			serve: map[string]func(http.ResponseWriter){"original": func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write([]byte("<html>hotlinking is not allowed</html>"))
+			}},
+			want: []string{"media"},
 		},
+		{name: "original refused by Telegram", telegram: refuse("original"), want: []string{"original", "media"}},
+		{name: "everything refused", telegram: refuse("original", "media", "thumb"), want: []string{"original", "media", "thumb"}, failed: true},
 		{
-			name: "original refused by Telegram",
-			telegram: func(photo string) (int, string) {
-				if strings.HasSuffix(photo, "/original/0") {
-					return http.StatusBadRequest, refused
-				}
-				return http.StatusOK, ""
-			},
-			want: []string{"/original/0", "/thumb/0"},
-		},
-		{
-			name:     "everything refused",
-			telegram: func(string) (int, string) { return http.StatusBadRequest, refused },
-			want:     []string{"/original/0", "/thumb/0", "/tile/0"},
-			failed:   true,
+			name:     "the same picture everywhere",
+			change:   func(r *search.MediaResult) { r.OriginalURL, r.ThumbURL = r.MediaURL, r.MediaURL },
+			telegram: refuse("media"), want: []string{"media"}, failed: true,
 		},
 		{
 			// The photo may have arrived: a second one would be a duplicate.
 			name:     "no word from Telegram",
 			telegram: func(string) (int, string) { return http.StatusBadGateway, "Bad Gateway" },
-			want:     []string{"/original/0"},
-			failed:   true,
+			want:     []string{"original"}, failed: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			picture := string(testJPEG(t))
 			covers := newCoverServer(t, func(w http.ResponseWriter, r *http.Request) bool {
-				if tt.original != nil && strings.HasPrefix(r.URL.Path, "/original/") {
-					tt.original(w)
+				kind := strings.Split(r.URL.Path, "/")[1]
+				if serve := tt.serve[kind]; serve != nil {
+					serve(w)
 					return true
 				}
 				w.Header().Set("Content-Type", "image/jpeg")
-				_, _ = w.Write([]byte(picture + r.URL.Path)) // decoders stop at the end marker
+				_, _ = w.Write([]byte(picture + kind)) // decoders stop at the end marker
 				return true
 			})
 			var sent []string
@@ -389,10 +396,10 @@ func TestPickSendsTheBestPictureThereIs(t *testing.T) {
 			api := telegramReplyServer(t, func(method string, fields map[string]string) (int, string) {
 				switch method {
 				case "sendPhoto":
-					name := strings.TrimPrefix(fields["file:photo"], picture)
-					sent = append(sent, name)
+					kind := strings.TrimPrefix(fields["file:photo"], picture)
+					sent = append(sent, kind)
 					if tt.telegram != nil {
-						return tt.telegram(name)
+						return tt.telegram(kind)
 					}
 				case "sendMessage":
 					text = fields["text"]
@@ -401,16 +408,45 @@ func TestPickSendsTheBestPictureThereIs(t *testing.T) {
 			})
 			defer api.Close()
 			h := &Handlers{api: newTestClient(t, api.URL), media: loopbackMedia(), log: discardLogger()}
-			sess := newGridSession(context.Background(), covers.images(1), "en")
-			h.sendGridPick(context.Background(), 42, 0, sess, 0, &tg.User{ID: 7})
+			results := covers.images(1)
+			if tt.change != nil {
+				tt.change(&results[0])
+			}
+			h.sendGridPick(context.Background(), 42, 0, newGridSession(context.Background(), results, "en"), 0, &tg.User{ID: 7})
 
-			if fmt.Sprint(sent) != fmt.Sprint(tt.want) {
+			if !slices.Equal(sent, tt.want) {
 				t.Errorf("sent %v, want %v", sent, tt.want)
 			}
 			if failed := text == i18n.T("en", "load.failed"); failed != tt.failed {
 				t.Errorf("told the user it failed: %v, want %v", failed, tt.failed)
 			}
 		})
+	}
+}
+
+// A host that accepts the connection and then says nothing is the worst case.
+// Its preview is downloaded by then and has to leave as soon as the time of the
+// original is up.
+func TestSilentOriginalCostsOnlyItsShareOfTheDeadline(t *testing.T) {
+	covers := newCoverServer(t, func(_ http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasPrefix(r.URL.Path, "/original/") {
+			return false
+		}
+		<-r.Context().Done()
+		return true
+	})
+	h, calls := newGridHandlers(t)
+	start := time.Now()
+	h.sendGridPick(context.Background(), 42, 0, newGridSession(context.Background(), covers.images(1), "en"), 0, &tg.User{ID: 7})
+	took := time.Since(start)
+	if fields := receiveTelegramCall(t, calls, "sendPhoto"); fields["file:photo"] == "" {
+		t.Fatal("no preview was sent")
+	}
+	if took < originalDeadline || took > originalDeadline+2*time.Second {
+		t.Errorf("the preview left after %v, want about %v", took, originalDeadline)
+	}
+	if n := covers.count("/media/0"); n != 1 {
+		t.Errorf("the preview was downloaded %d times", n)
 	}
 }
 
