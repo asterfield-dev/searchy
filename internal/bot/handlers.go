@@ -35,6 +35,7 @@ type resultMeta struct {
 
 type Handlers struct {
 	backend         search.Backend
+	ahead           search.AheadBackend // the same backend, if it can search ahead
 	api             *tg.Client
 	deb             *debouncer
 	log             *slog.Logger
@@ -87,8 +88,10 @@ func NewHandlers(o Options) *Handlers {
 	if backend == nil {
 		backend = search.LegacyBackend{Aggregator: o.Aggregator, Shared: true}
 	}
+	ahead, _ := backend.(search.AheadBackend)
 	return &Handlers{
 		backend:         backend,
+		ahead:           ahead,
 		api:             o.Telegram,
 		deb:             newDebouncer(o.DebounceDelay),
 		log:             o.Logger,
@@ -170,10 +173,7 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		return
 	}
 	cats, q := parseQuery(iq.Query)
-	if strings.TrimSpace(q) == "" {
-		if dctx.Err() != nil {
-			return
-		}
+	if q == "" {
 		// Completed partial searches can keep an owner lease after their handler
 		// returns. An empty request revokes it without starting another search.
 		_, _ = h.backend.SearchPage(dctx, search.PageRequest{UserID: iq.From.ID, Scope: "inline"})
@@ -184,38 +184,49 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		return
 	}
 
-	sctx, cancel := context.WithTimeout(dctx, h.requestTimeout)
-	defer cancel()
-	page, err := h.backend.SearchPage(sctx, search.PageRequest{
+	request := search.PageRequest{
 		Query: q, Categories: cats, Language: search.SearchLanguage(lang),
 		Offset: iq.Offset, UserID: iq.From.ID, Scope: "inline", Limit: min(h.maxResults, 24),
-	})
+	}
+	if h.ahead != nil && !continuation {
+		h.ahead.SearchAhead(request) // returns at once; the backend decides whether to act
+	}
+	sctx, cancel := context.WithTimeout(dctx, h.requestTimeout)
+	defer cancel()
+	searchStart := time.Now()
+	page, err := h.backend.SearchPage(sctx, request)
+	searchTime := time.Since(searchStart)
 	if dctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return // superseded by a newer query
 	}
 	if err != nil {
-		h.answer(dctx, iq.ID, searchErrorResult(lang, err), "", 1)
-		if iq.Offset == "" {
-			h.recordSearch(&iq.From, categoryStr(cats), 0, int(time.Since(start).Milliseconds()), "inline")
+		total := time.Since(start)
+		if !continuation {
+			h.recordSearch(&iq.From, categoryStr(cats), 0, int(total.Milliseconds()), "inline")
 		}
+		answerTime := h.answer(dctx, iq.ID, searchErrorResult(lang, err), "", 1)
+		h.log.Info("inline", "continuation", continuation, "failed", searchFailure(err),
+			"ms", total.Milliseconds(), "search_ms", searchTime.Milliseconds(), "answer_ms", answerTime.Milliseconds())
 		return
 	}
 
 	results := inlineReady(page.Results)
+	linksStart := time.Now()
 	downloadURLs := h.inlineDownloadURLs(dctx, &iq.From, results)
+	linksTime := time.Since(linksStart)
 	if dctx.Err() != nil {
 		return
 	}
 	inline := buildInlineResults(results, lang, downloadURLs)
 	h.cacheMeta(results) // so chosen_inline_result can record what was sent
-	h.log.Info("inline", "continuation", iq.Offset != "", "results", len(inline), "degraded", page.Degraded, "ms", time.Since(start).Milliseconds())
+	total := time.Since(start)
 
-	if iq.Offset == "" {
-		h.recordSearch(&iq.From, categoryStr(cats), len(inline), int(time.Since(start).Milliseconds()), "inline")
+	if !continuation {
+		h.recordSearch(&iq.From, categoryStr(cats), len(inline), int(total.Milliseconds()), "inline")
 		h.touchCore(&iq.From, nil) // inline has no chat context → DM/0 presence rollup
 	}
 
-	if len(inline) == 0 && iq.Offset == "" {
+	if len(inline) == 0 && !continuation {
 		inline = emptyResult(lang, q)
 	}
 	cacheTime := h.inlineCacheTime
@@ -223,11 +234,39 @@ func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery
 		// tg's zero means Telegram's 300s default, so send an explicit short TTL.
 		cacheTime = 1
 	}
-	h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
+	answerTime := h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
+	// ms runs from the update to the finished answer. answer_ms, the call that
+	// delivers it, comes on top. What search_ms and links_ms leave of ms went to
+	// the debounce delay and the language lookup.
+	h.log.Info("inline", "continuation", continuation, "results", len(results), "dropped", len(page.Results)-len(results),
+		"degraded", page.Degraded, "ahead", page.Ahead, "ms", total.Milliseconds(), "search_ms", searchTime.Milliseconds(),
+		"links_ms", linksTime.Milliseconds(), "answer_ms", answerTime.Milliseconds())
 }
 
-func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQueryResult, next string, cacheTime int) {
-	err := h.api.AnswerInlineQuery(ctx, id, tg.InlineAnswer{
+// searchFailure names a failed search for the log, never quoting the error: a
+// backend's message can carry the query.
+func searchFailure(err error) string {
+	switch {
+	case errors.Is(err, search.ErrExpiredCursor):
+		return "expired"
+	case errors.Is(err, search.ErrUnavailable):
+		return "unavailable"
+	default:
+		return search.FailureReason(err)
+	}
+}
+
+// inlineAnswerTimeout bounds the answer, retries included. Telegram drops a
+// query it got no answer to within seconds, so waiting longer only holds a
+// worker.
+const inlineAnswerTimeout = 10 * time.Second
+
+// answer sends an inline answer and returns how long that took.
+func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQueryResult, next string, cacheTime int) time.Duration {
+	start := time.Now()
+	actx, cancel := context.WithTimeout(ctx, inlineAnswerTimeout)
+	defer cancel()
+	err := h.api.AnswerInlineQuery(actx, id, tg.InlineAnswer{
 		Results:    results,
 		NextOffset: next,
 		CacheTime:  cacheTime,
@@ -235,9 +274,10 @@ func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQue
 		// to them, so a shared cache entry would hand one user another's.
 		IsPersonal: true,
 	})
-	if err != nil {
+	if err != nil && ctx.Err() == nil { // not when a newer query cancelled this one
 		h.log.Warn("answerInlineQuery failed", "err", err)
 	}
+	return time.Since(start)
 }
 
 // onChosen records which result the user actually sent (needs inline feedback

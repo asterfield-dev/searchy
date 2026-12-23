@@ -43,44 +43,53 @@ func (h *Handlers) inlineDownloadURLs(ctx context.Context, user *tg.User, result
 	bridgeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var mu sync.Mutex
+	var wanted, failed int
+	var firstErr error
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for _, result := range results {
 		if result.Category != search.CatVideo || result.PageURL == "" {
 			continue
 		}
-		result := result
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wanted++
+		wg.Go(func() {
+			var token string
+			var err error
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
+				token, err = h.vido.MintIntent(bridgeCtx, vidobridge.Intent{
+					OwnerUserID:   user.ID,
+					Kind:          "video",
+					DeliveryMode:  "vido_dm",
+					SourceURL:     result.PageURL,
+					Platform:      hostOf(result.PageURL),
+					SourceSurface: "searchy_inline",
+					Username:      user.Username,
+					FirstName:     user.FirstName,
+					LastName:      user.LastName,
+					TelegramLang:  user.LanguageCode,
+				})
+				<-sem
 			case <-bridgeCtx.Done():
-				return
-			}
-			token, err := h.vido.MintIntent(bridgeCtx, vidobridge.Intent{
-				OwnerUserID:   user.ID,
-				Kind:          "video",
-				DeliveryMode:  "vido_dm",
-				SourceURL:     result.PageURL,
-				Platform:      hostOf(result.PageURL),
-				SourceSurface: "searchy_inline",
-				Username:      user.Username,
-				FirstName:     user.FirstName,
-				LastName:      user.LastName,
-				TelegramLang:  user.LanguageCode,
-			})
-			if err != nil {
-				h.log.Warn("vido inline intent unavailable", "err", err)
-				return
+				err = bridgeCtx.Err()
 			}
 			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
 			urls[result.ID] = vidobridge.DeepLink(h.vidoBotUsername, token)
-			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
+	// One line per answer, and none when the user typed on and nobody will see it.
+	if failed > 0 && ctx.Err() == nil {
+		h.log.Warn("vido inline links unavailable", "failed", failed, "wanted", wanted, "err", firstErr)
+	}
 	return urls
 }
 
