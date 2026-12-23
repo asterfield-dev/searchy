@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,6 +38,15 @@ import (
 // first refused connection.
 const telegramStartupTimeout = 2 * time.Minute
 
+// telegramUploadTimeout bounds one send that carries a file. The Bot API server
+// answers only after it has read the file and passed it on to Telegram, which
+// takes minutes for a large video.
+const telegramUploadTimeout = 10 * time.Minute
+
+// drainTimeout bounds the wait for the vido workers after SIGTERM. The compose
+// files give the container 30 seconds before SIGKILL.
+const drainTimeout = 20 * time.Second
+
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "probe the local /healthz endpoint and exit (for container healthchecks)")
 	flag.Parse()
@@ -44,13 +54,22 @@ func main() {
 		os.Exit(runHealthcheck())
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	level, levelErr := logLevel(os.Getenv("LOG_LEVEL"))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	if levelErr != nil {
+		logger.Warn("LOG_LEVEL must be debug, info, warn or error; using info", "err", levelErr)
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("config", "err", err)
 		os.Exit(1)
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// The first signal starts the drain. The second one ends the process.
+	context.AfterFunc(ctx, stop)
 
 	// Shared, tuned HTTP client for search (NOT for Telegram long polling, whose
 	// held-open connections would trip ResponseHeaderTimeout).
@@ -59,35 +78,29 @@ func main() {
 	backend, closeSearch := searchBackend(cfg, client, logger)
 	defer closeSearch()
 
-	// Postgres for search analytics. Best-effort: if it's unset or unreachable,
-	// the bot still runs (stats disabled).
-	store, err := db.Open(context.Background(), cfg.DatabaseURL)
+	// Postgres for search analytics and the shared cross-bot core store (identity,
+	// presence, language). Both are best-effort and connect in the background: the
+	// bot searches without them, and picks each one up whenever it answers.
+	store, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
-		logger.Warn("postgres unavailable — running without persistence", "err", err)
-		store = nil
+		logger.Warn("postgres disabled — running without persistence", "err", err)
 	} else if store != nil {
-		logger.Info("postgres connected")
 		defer store.Close()
+		go connectDatabase(ctx, logger, "postgres", store.Connect)
 	}
-
-	// Shared cross-bot core store (identity, presence, language). Best-effort: if
-	// unset or unreachable, the bot still runs and language falls back to the
-	// Telegram hint.
-	coreStore, err := core.Open(context.Background(), cfg.CoreDatabaseURL)
+	coreStore, err := core.Open(ctx, cfg.CoreDatabaseURL)
 	if err != nil {
-		logger.Warn("core unavailable — running without shared identity", "err", err)
-		coreStore = nil
+		logger.Warn("core disabled — running without shared identity", "err", err)
 	} else if coreStore != nil {
-		logger.Info("core connected")
 		defer coreStore.Close()
+		go connectDatabase(ctx, logger, "core", coreStore.Connect)
 	}
 
 	var bridge *vidobridge.Bridge
 	if cfg.VidoBridgeEnabled {
-		bridge, err = vidobridge.Open(context.Background(), cfg.CoreDatabaseURL)
+		bridge, err = vidobridge.Open(ctx, cfg.CoreDatabaseURL)
 		if err != nil {
 			logger.Warn("vido bridge unavailable — search remains active", "err", err)
-			bridge = nil
 		} else if bridge == nil {
 			logger.Warn("vido bridge disabled — CORE_DATABASE_URL is unset")
 		} else {
@@ -96,21 +109,7 @@ func main() {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// One Telegram client for the whole process: it is safe for concurrent use,
-	// and the update workers share its connection pool.
-	telegramHTTP := &http.Client{Timeout: 10 * time.Minute}
-	api := tg.New(cfg.BotToken,
-		tg.WithAPIBase(cfg.TelegramBotAPIBaseURL),
-		tg.WithHTTPClient(telegramHTTP),
-		tg.WithLogger(logger),
-		// Telegram's own default omits update kinds a bot has to ask for, and
-		// searchy lives on two of these: inline_query is its primary surface and
-		// chosen_inline_result is the only way to learn what was sent.
-		tg.WithAllowedUpdates("inline_query", "chosen_inline_result", "message", "callback_query"),
-	)
+	api := telegramClient(cfg, logger)
 
 	handlers := bothandlers.NewHandlers(bothandlers.Options{
 		Backend:         backend,
@@ -158,8 +157,9 @@ func main() {
 	// Command menus are localized per language (16 × 2 scopes); register them off
 	// the critical path so the handful of setMyCommands calls don't delay polling.
 	go registerCommands(ctx, api, logger)
-	go handlers.RunDeliveryWorker(ctx)
-	go handlers.RunNotificationWorker(ctx)
+	var workers sync.WaitGroup
+	workers.Go(func() { handlers.RunDeliveryWorker(ctx) })
+	workers.Go(func() { handlers.RunNotificationWorker(ctx) })
 
 	// Health endpoint for container orchestration.
 	healthSrv := startHealthServer(logger, cfg.VidoBridgeEnabled, bridge, cfg.SearchBackend, cfg.SearchFallback)
@@ -175,7 +175,83 @@ func main() {
 	if err := handlers.Run(ctx); err != nil { // blocks until ctx is cancelled (SIGINT/SIGTERM)
 		logger.Error("polling stopped", "err", err)
 	}
+	// The workers record in core what they have sent. Closing the pools under
+	// them would lose that and leave the job leased.
+	stop()
+	if !waitFor(&workers, drainTimeout) {
+		logger.Warn("vido workers did not stop in time", "waited", drainTimeout.String())
+	}
 	logger.Info("shutdown complete")
+}
+
+// logLevel reads LOG_LEVEL. Unset means info; an unknown value means info and an
+// error, because a typo in a diagnostic setting is no reason to stay down.
+func logLevel(value string) (slog.Level, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return slog.LevelInfo, nil
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(value)); err != nil {
+		return slog.LevelInfo, err
+	}
+	return level, nil
+}
+
+// connectDatabase calls connect until it succeeds or ctx ends. A host reboot
+// starts the bot and its databases together, so the first attempt often fails.
+func connectDatabase(ctx context.Context, logger *slog.Logger, name string, connect func(context.Context) error) {
+	wait := time.Second
+	for attempt := 1; ; attempt++ {
+		err := connect(ctx)
+		if err == nil {
+			logger.Info(name+" connected", "attempt", attempt)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// The same error repeats for as long as the outage lasts.
+		if attempt == 1 || attempt%10 == 0 {
+			logger.Warn(name+" unavailable — running without it, will retry", "err", err, "attempt", attempt)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, time.Minute)
+	}
+}
+
+// waitFor reports whether the group finished within limit.
+func waitFor(group *sync.WaitGroup, limit time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		group.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// telegramClient builds the one Telegram client of the process: it is safe for
+// concurrent use, and the update workers share its connection pool. The pool is
+// tg's own, sized for that; http.DefaultTransport keeps two idle connections.
+func telegramClient(cfg *config.Config, logger *slog.Logger, extra ...tg.Option) *tg.Client {
+	return tg.New(cfg.BotToken, append([]tg.Option{
+		tg.WithAPIBase(cfg.TelegramBotAPIBaseURL),
+		tg.WithUploadTimeout(telegramUploadTimeout),
+		tg.WithLogger(logger),
+		// Telegram's own default omits update kinds a bot has to ask for, and
+		// searchy lives on two of these: inline_query is its primary surface and
+		// chosen_inline_result is the only way to learn what was sent.
+		tg.WithAllowedUpdates("inline_query", "chosen_inline_result", "message", "callback_query"),
+	}, extra...)...)
 }
 
 // requiredMethods lists what searchy genuinely cannot work without, so a Bot
@@ -211,9 +287,17 @@ func registerCommands(ctx context.Context, api *tg.Client, logger *slog.Logger) 
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	var failed int
+	var last error
 	set := func(scope, lang string, cmds []tg.BotCommand) {
+		// Out of time or shutting down: the remaining calls cannot succeed.
+		if cctx.Err() != nil {
+			failed++
+			return
+		}
 		if err := api.SetMyCommandsForScope(cctx, cmds, &tg.BotCommandScope{Type: scope, LanguageCode: lang}); err != nil {
-			logger.Warn("setMyCommands", "scope", scope, "lang", lang, "err", err)
+			failed++
+			last = err
 		}
 	}
 	commands := func(lang string) (private, group []tg.BotCommand) {
@@ -236,6 +320,9 @@ func registerCommands(ctx context.Context, api *tg.Client, logger *slog.Logger) 
 		p, g := commands(opt.Code)
 		set("all_private_chats", opt.Code, p)
 		set("all_group_chats", opt.Code, g)
+	}
+	if failed > 0 && ctx.Err() == nil {
+		logger.Warn("some command menus were not updated", "failed", failed, "last_err", last)
 	}
 }
 
