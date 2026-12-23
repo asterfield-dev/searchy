@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS searches (
 );
 ALTER TABLE searches DROP COLUMN IF EXISTS query;
 CREATE INDEX IF NOT EXISTS idx_searches_user    ON searches (user_id);
+-- searchy itself never filters by time. Monitoring and release statistics that
+-- read this table directly do.
 CREATE INDEX IF NOT EXISTS idx_searches_created ON searches (created_at);
 
 -- One row per result the user picked/sent — type + engine only, no query/title/url.

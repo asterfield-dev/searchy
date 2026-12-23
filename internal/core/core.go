@@ -36,9 +36,10 @@ type Core struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects to the core Postgres. Returns (nil, nil) if url is empty (core
-// integration disabled). A connect/ping failure returns an error so the caller
-// can decide to continue without it.
+// Open prepares the connection pool. Returns (nil, nil) if url is empty (core
+// integration disabled) and an error only for a url it cannot parse. It does not
+// wait for core: a core that starts after the bot, as after a host reboot, is
+// used as soon as it answers instead of staying off until the next restart.
 func Open(ctx context.Context, url string) (*Core, error) {
 	if url == "" {
 		return nil, nil
@@ -50,18 +51,28 @@ func Open(ctx context.Context, url string) (*Core, error) {
 	cfg.MaxConns = 4
 	cfg.MinConns = 1 // keep one warm so interactive language reads don't cold-connect
 	cfg.MaxConnIdleTime = 5 * time.Minute
+	// Without it a dial to a host that drops packets holds its pool slot for two
+	// minutes, long after the query that asked for it gave up.
+	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect core: %w", err)
 	}
+	return &Core{pool: pool}, nil
+}
+
+// Connect checks that core answers.
+func (c *Core) Connect(ctx context.Context) error {
+	if !c.ready() {
+		return nil
+	}
 	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping core: %w", err)
+	if err := c.pool.Ping(pingCtx); err != nil {
+		return fmt.Errorf("ping core: %w", err)
 	}
-	return &Core{pool: pool}, nil
+	return nil
 }
 
 func (c *Core) Close() {

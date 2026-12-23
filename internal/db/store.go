@@ -37,57 +37,50 @@ type Stats struct {
 	PeakHour  int // 0-23, or -1 if there's no data
 }
 
-// UserStats computes one user's stats.
-func (s *Store) UserStats(ctx context.Context, userID int64) (Stats, bool) {
+// UserStats computes one user's stats. ok is false when there is no database or
+// it did not answer; the zeros returned then are not the user's numbers.
+func (s *Store) UserStats(ctx context.Context, userID int64) (st Stats, ok bool) {
+	return s.stats(ctx, `
+		SELECT (SELECT count(*) FROM searches WHERE user_id=$1),
+		       0::bigint,
+		       sent, photos, videos,
+		       COALESCE((SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'Europe/Kyiv')::int
+		                 FROM searches WHERE user_id=$1
+		                 GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1), -1)
+		FROM (SELECT count(*) AS sent,
+		             count(*) FILTER (WHERE result_type='photo') AS photos,
+		             count(*) FILTER (WHERE result_type='video') AS videos
+		      FROM selections WHERE user_id=$1) picked`, userID)
+}
+
+// GlobalStats computes all-users aggregate stats. ok is false as in UserStats.
+func (s *Store) GlobalStats(ctx context.Context) (st Stats, ok bool) {
+	return s.stats(ctx, `
+		SELECT searches, users,
+		       sent, photos, videos,
+		       COALESCE((SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'Europe/Kyiv')::int
+		                 FROM searches
+		                 GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1), -1)
+		FROM (SELECT count(*) AS searches, count(DISTINCT user_id) AS users FROM searches) made,
+		     (SELECT count(*) AS sent,
+		             count(*) FILTER (WHERE result_type='photo') AS photos,
+		             count(*) FILTER (WHERE result_type='video') AS videos
+		      FROM selections) picked`)
+}
+
+// stats reads one panel in one statement: one round trip, and numbers that
+// belong to the same moment.
+func (s *Store) stats(ctx context.Context, query string, args ...any) (Stats, bool) {
 	if !s.ready() {
 		return Stats{PeakHour: -1}, false
 	}
-	st := Stats{PeakHour: -1}
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM searches WHERE user_id=$1`, userID).Scan(&st.Searches)
-	_ = s.pool.QueryRow(ctx, `
-		SELECT count(*),
-		       count(*) FILTER (WHERE result_type='photo'),
-		       count(*) FILTER (WHERE result_type='video')
-		FROM selections WHERE user_id=$1`, userID).
-		Scan(&st.Sent, &st.PhotoSent, &st.VideoSent)
-	st.PeakHour = s.peakHour(ctx, "WHERE user_id=$1", userID)
-	return st, true
-}
-
-// GlobalStats computes all-users aggregate stats.
-func (s *Store) GlobalStats(ctx context.Context) (Stats, bool) {
-	if !s.ready() {
+	var st Stats
+	err := s.pool.QueryRow(ctx, query, args...).
+		Scan(&st.Searches, &st.Users, &st.Sent, &st.PhotoSent, &st.VideoSent, &st.PeakHour)
+	if err != nil {
 		return Stats{PeakHour: -1}, false
 	}
-	st := Stats{PeakHour: -1}
-	_ = s.pool.QueryRow(ctx, `SELECT count(*), count(DISTINCT user_id) FROM searches`).
-		Scan(&st.Searches, &st.Users)
-	_ = s.pool.QueryRow(ctx, `
-		SELECT count(*),
-		       count(*) FILTER (WHERE result_type='photo'),
-		       count(*) FILTER (WHERE result_type='video')
-		FROM selections`).
-		Scan(&st.Sent, &st.PhotoSent, &st.VideoSent)
-	st.PeakHour = s.peakHour(ctx, "", nil)
 	return st, true
-}
-
-// peakHour returns the local hour (0-23) with the most searches, or -1.
-func (s *Store) peakHour(ctx context.Context, where string, arg any) int {
-	q := `SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'Europe/Kyiv')::int
-	      FROM searches ` + where + `
-	      GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1`
-	var h *int
-	var err error
-	if arg != nil {
-		err = s.pool.QueryRow(ctx, q, arg).Scan(&h)
-	} else {
-		err = s.pool.QueryRow(ctx, q).Scan(&h)
-	}
-	if err != nil || h == nil {
-		return -1
-	}
-	return *h
 }
 
 // nz maps "" to nil so empty strings store as SQL NULL.

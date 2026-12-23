@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 .git
 .env
+.env.*
+.claude/
+.github/
 .DS_Store
 ._*
 **/._*
+/searchy
+bin/
+deploy/
+docs/
+outputs/
+*.log
+*.md
 tmp/
 dist/
 coverage.out

@@ -164,12 +164,20 @@ func TestValidURL(t *testing.T) {
 		"https://example.com/a.jpg",
 		"https://i.ytimg.com/vi/abc/hqdefault.jpg",
 		"https://p16.tiktokcdn.com/cover.jpg?x=1",
+		"https://example.com:443/a.jpg",
+		"https://1.example.com/a.jpg",
+		"https://home.example/a.jpg",
 	}
 	bad := []string{
 		"", "http://example.com/a.jpg", "https://localhost/a.jpg",
 		"https://example.com/a b.jpg", "https://example.com/\na.jpg",
 		"ftp://example.com/a.jpg", "https://", "data:image/png;base64,iVBOR",
 		"https://user@example.com/a.jpg",
+		"https://127.0.0.1/a.jpg", "https://169.254.169.254/latest", "https://[::1]/a.jpg",
+		"https://[::ffff:10.0.0.1]/a.jpg", "https://2130706433/a.jpg", "https://127.1/a.jpg",
+		"https://0177.0.0.1/a.jpg", "https://0x7f.0x1/a.jpg", "https://example.com./a.jpg", "https://.com/a.jpg",
+		"https://media.local/a.jpg", "https://printer.INTERNAL/a.jpg", "https://nas.lan/a.jpg",
+		"https://a.onion/x.jpg", "https://example.com:8443/a.jpg",
 	}
 	for _, value := range good {
 		if !validURL(value) {
@@ -251,6 +259,20 @@ func TestParseDurationAndDimensions(t *testing.T) {
 	width, height := dimensions(json.RawMessage(`"1280"`), json.RawMessage(`720`), "")
 	if width != 1280 || height != 720 {
 		t.Fatalf("dimensions = %dx%d", width, height)
+	}
+}
+
+// Engines report sizes as free text. A number that does not fit an int must
+// read as unknown, not as the largest int.
+func TestDimensionsIgnoreNumbersOutOfRange(t *testing.T) {
+	const huge = "99999999999999999999"
+	for _, raw := range []string{huge, `"` + huge + `"`, `" ` + huge + ` "`} {
+		if got := rawInt(json.RawMessage(raw)); got != 0 {
+			t.Errorf("rawInt(%s) = %d, want 0", raw, got)
+		}
+	}
+	if w, h := dimensions(nil, nil, huge+"x"+huge); w != 0 || h != 0 {
+		t.Errorf("dimensions = %dx%d, want 0x0", w, h)
 	}
 }
 
