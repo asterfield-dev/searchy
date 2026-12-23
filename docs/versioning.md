@@ -159,6 +159,9 @@ testing on the primary searchy instance. This uses the production pre-release
 shortcut above: the tag stays on `dev`, the running version stays an alpha, and
 live delivery checks remain open until they have actually been exercised.
 
+`v1.1.0-alpha.1` goes to the primary instance the same way, also at the owner's
+request.
+
 ## Breaking-sensitive surface
 
 A change is breaking — and needs a `Breaking` changelog entry — when it affects:

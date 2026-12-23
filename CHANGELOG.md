@@ -11,6 +11,8 @@ See [`docs/versioning.md`](docs/versioning.md) for what the numbers mean and
 
 ## Unreleased
 
+## v1.1.0-alpha.1 - 2026-12-23
+
 Searching is faster. The first page goes out as soon as it is full, searchy
 starts likely queries while they are still being typed, and pictures arrive in
 full size more often. Nobody has to learn anything new.
@@ -114,6 +116,9 @@ alone, measured against live Bing with DuckDuckGo simulated at its usual speed.
 
 ### Known Limitations
 
+- Before this tag the bot ran only against a stand-in for Telegram. Delivery of
+  photos and large videos, and the handover to vido on SIGTERM, have yet to be
+  seen on the real services.
 - DuckDuckGo Images refuses after a handful of requests, so images still come
   mostly from Bing.
 - How often a query is guessed right for real users is not known yet. In a
