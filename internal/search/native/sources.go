@@ -217,6 +217,9 @@ func resolveLocale(raw string) locale {
 			l.country = strings.ToUpper(part)
 			l.market = l.language + "-" + l.country
 			l.duck = part + "-" + l.language
+			if part == "gb" {
+				l.duck = "uk-" + l.language // DuckDuckGo's own code for Britain
+			}
 			if l.language == "ja" {
 				l.duck = "jp-jp"
 			}

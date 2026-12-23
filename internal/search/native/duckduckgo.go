@@ -46,9 +46,9 @@ type duckSource struct {
 }
 
 func newDuckSource(ddg *duckDuckGo, category search.Category) *duckSource {
-	// DuckDuckGo blocks an address after a handful of requests and keeps it
-	// blocked for longer than a user's session, so ten minutes loses nothing.
-	// Half an hour bounds a longer Retry-After.
+	// DuckDuckGo refuses an address after a handful of requests, and asking
+	// again within minutes only adds a failed call to each search. How long a
+	// refusal lasts is not known; half an hour bounds a longer Retry-After.
 	return &duckSource{ddg: ddg, category: category, pause: pause{usual: 10 * time.Minute, longest: 30 * time.Minute}}
 }
 

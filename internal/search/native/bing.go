@@ -312,9 +312,10 @@ func (r bingRecord) image(engine string, order int, markup []byte) (search.Media
 	}
 	// Telegram downloads the photo itself when a card is picked and sends
 	// nothing if that fails, so the choice is by reliability first. A plain GET
-	// of 54 JPEG originals failed for 10 (dead links, hotlink refusals, WebP
-	// under a .jpg name), and for 53 of 57 unsigned Bing copies. Signed copies
-	// and previews always arrived. Bing signs a copy only for http originals.
+	// failed for 10 of 54 JPEG originals (dead links, refusals, lost connections,
+	// WebP under a .jpg name) and for 53 of 57 unsigned Bing copies. All 60
+	// previews and all 5 signed copies arrived. Bing signs only the copies of
+	// http originals.
 	for _, copied := range []string{link.Get("mediaurl"), link.Get("cdnurl")} {
 		u, err := url.Parse(copied)
 		if err == nil && photoURL(copied) != "" && bingSignedCopy(u) && u.Query().Get("riu") == r.Media &&

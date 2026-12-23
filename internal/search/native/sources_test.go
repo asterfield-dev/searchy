@@ -231,6 +231,9 @@ func TestAllLocalesAndSafeSearchParameters(t *testing.T) {
 	if got := resolveLocale("fr-CA"); got.market != "fr-CA" || got.duck != "ca-fr" {
 		t.Fatal(got)
 	}
+	if got := resolveLocale("en-GB"); got.market != "en-GB" || got.duck != "uk-en" {
+		t.Fatal(got)
+	}
 	if got := resolveLocale("all"); got.market != "" || got.duck != "wt-wt" {
 		t.Fatal(got)
 	}
