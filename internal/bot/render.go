@@ -10,21 +10,18 @@ import (
 )
 
 // videoCaption builds an HTML caption for a video card: bold title + a metadata
-// line (author · duration).
+// line (author · duration). Its parts are clipped before they become HTML: a cut
+// through a tag makes Telegram refuse the card, and in an inline answer every
+// other card with it. The limit of 1024 applies to the text without the markup.
 func videoCaption(r search.MediaResult) string {
-	var b strings.Builder
+	var lines []string
 	if r.Title != "" {
-		b.WriteString("<b>")
-		b.WriteString(escapeHTML(r.Title))
-		b.WriteString("</b>")
+		lines = append(lines, "<b>"+escapeHTML(clipRunes(r.Title, 256))+"</b>")
 	}
 	if meta := metaLine(r); meta != "" {
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(escapeHTML(meta)) // metaLine is plain text; escape for the HTML caption
+		lines = append(lines, escapeHTML(clipRunes(meta, 256)))
 	}
-	return clipRunes(b.String(), 1024)
+	return strings.Join(lines, "\n")
 }
 
 // openLabel mirrors vido's source-button style ("🔗 Open on YouTube" /
@@ -95,7 +92,7 @@ func fmtDuration(sec int) string {
 }
 
 // clipRunes truncates to at most max runes (not bytes) to avoid splitting a
-// multi-byte character and to respect Telegram's character-based caption limit.
+// multi-byte character and to respect Telegram's character-based limits.
 func clipRunes(s string, max int) string {
 	if len([]rune(s)) <= max {
 		return s

@@ -2,6 +2,9 @@ package bot
 
 import (
 	"context"
+	"fmt"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -31,17 +34,15 @@ func updateWorkers(n int) int {
 // Run long-polls Telegram and dispatches updates until ctx is cancelled.
 //
 // Updates are handled concurrently rather than in arrival order, because the
-// inline path deliberately blocks: the debouncer holds a keystroke for its
-// window and then abandons it if a newer one arrived, which only works when
-// both are in flight at once. Handling one update at a time would turn every
-// keystroke into a full search and stall the poll for the debounce delay.
+// inline path deliberately abandons work: a newer keystroke cancels the search
+// for the older one, which only works when both are in flight at once. Handling
+// one update at a time would turn every keystroke into a full search.
 //
 // The offset therefore advances as soon as an update is dispatched, not once
 // it is finished. Confirming work that is still running loses an update if the
-// process dies mid-flight; the alternative is a poll loop held hostage by a
-// query the debouncer is deliberately doing nothing about. searchy's work is a
-// stateless search with no bookkeeping to reconcile, so a lost update costs a
-// user one retyped query -- which is what the previous dispatcher did too.
+// process dies mid-flight; the alternative is a poll loop held hostage by the
+// slowest search. searchy's work is a stateless search with no bookkeeping to
+// reconcile, so a lost update costs a user one retyped query.
 func (h *Handlers) Run(ctx context.Context) error {
 	backoffStep := h.pollBackoffStep
 	if backoffStep <= 0 {
@@ -81,6 +82,9 @@ func (h *Handlers) Run(ctx context.Context) error {
 		}
 		for _, update := range updates {
 			offset = update.UpdateID + 1
+			if iq := update.InlineQuery; iq != nil {
+				h.deb.supersede(iq.From.ID, update.UpdateID, isContinuation(iq))
+			}
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
@@ -90,9 +94,25 @@ func (h *Handlers) Run(ctx context.Context) error {
 			go func(update tg.Update) {
 				defer inFlight.Done()
 				defer func() { <-slots }()
+				defer h.survive("update")
 				h.Route(ctx, &update)
 			}(update)
 		}
 	}
 	return nil
+}
+
+// survive, deferred, keeps one bad update from taking the bot down: Telegram
+// would deliver it again after the restart. The panic value stays out of the log
+// unless it comes from the runtime, since it could quote the query.
+func (h *Handlers) survive(where string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	reason := fmt.Sprintf("%T", v)
+	if err, ok := v.(runtime.Error); ok {
+		reason = err.Error()
+	}
+	h.log.Error("panic", "in", where, "reason", reason, "stack", string(debug.Stack()))
 }

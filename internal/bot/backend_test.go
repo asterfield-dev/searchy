@@ -41,7 +41,6 @@ func newSearchTestHandlers(t *testing.T, o Options) (*Handlers, <-chan telegramC
 	})
 	t.Cleanup(api.Close)
 	o.Telegram = newTestClient(t, api.URL)
-	o.HTTPClient = http.DefaultClient
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -50,7 +49,9 @@ func newSearchTestHandlers(t *testing.T, o Options) (*Handlers, <-chan telegramC
 	}
 	o.InlineCacheTime = 300
 	o.RequestTimeout = 2 * time.Second
-	return NewHandlers(o), calls
+	h := NewHandlers(o)
+	h.media = loopbackMedia()
+	return h, calls
 }
 
 func receiveTelegramCall(t *testing.T, calls <-chan telegramCall, method string) map[string]string {
@@ -132,7 +133,7 @@ func TestInlineMixedSearchShortCachesDegradedPage(t *testing.T) {
 					MediaURL: "https://media.example/image.jpg", ThumbURL: "https://media.example/thumb.jpg",
 				}}, Degraded: degraded}, nil
 			})})
-			h.onInline(context.Background(), &tg.InlineQuery{ID: "mixed", Query: "cats", From: tg.User{ID: 7}})
+			h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "mixed", Query: "cats", From: tg.User{ID: 7}})
 			fields := receiveTelegramCall(t, calls, "answerInlineQuery")
 			cacheTime := "300"
 			if degraded {
@@ -177,7 +178,7 @@ func TestInlineBackendErrorsAreLocalizedAndRetryable(t *testing.T) {
 					return search.Page{}, tt.err
 				}),
 			})
-			h.onInline(context.Background(), &tg.InlineQuery{
+			h.onInline(context.Background(), 0, &tg.InlineQuery{
 				ID: tt.name, Query: "sensitive-query", Offset: "sensitive-cursor", From: tg.User{ID: 42, LanguageCode: "ru"},
 			})
 			fields := receiveTelegramCall(t, calls, "answerInlineQuery")
@@ -211,14 +212,14 @@ func TestInlineSupersededRequestsNeverAnswer(t *testing.T) {
 			})})
 			go func() {
 				defer close(finished)
-				h.onInline(context.Background(), &tg.InlineQuery{ID: "old", Query: "old query", From: tg.User{ID: 42}})
+				h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "old", Query: "old query", From: tg.User{ID: 42}})
 			}()
 			select {
 			case <-started:
 			case <-time.After(3 * time.Second):
 				t.Fatal("old search never started")
 			}
-			h.onInline(context.Background(), &tg.InlineQuery{ID: "new", Query: newer, From: tg.User{ID: 42}})
+			h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "new", Query: newer, From: tg.User{ID: 42}})
 			select {
 			case <-finished:
 			case <-time.After(3 * time.Second):
@@ -241,7 +242,7 @@ func TestInlineCancelledBackendDoesNotAnswer(t *testing.T) {
 	h, calls := newSearchTestHandlers(t, Options{Backend: backendFunc(func(context.Context, search.PageRequest) (search.Page, error) {
 		return search.Page{}, context.Canceled
 	})})
-	h.onInline(context.Background(), &tg.InlineQuery{ID: "cancelled", Query: "cats", From: tg.User{ID: 42}})
+	h.onInline(context.Background(), 0, &tg.InlineQuery{ID: "cancelled", Query: "cats", From: tg.User{ID: 42}})
 	select {
 	case call := <-calls:
 		t.Fatalf("cancelled search answered: %+v", call)
@@ -272,7 +273,7 @@ func TestLegacyAggregatorCompatibilityAndPageLimit(t *testing.T) {
 	})
 	h, calls := newSearchTestHandlers(t, Options{Aggregator: aggregator})
 	for _, offset := range []string{"8", "9", "10"} {
-		h.onInline(context.Background(), &tg.InlineQuery{ID: offset, Query: "i:cats", Offset: offset, From: tg.User{ID: 42}})
+		h.onInline(context.Background(), 0, &tg.InlineQuery{ID: offset, Query: "i:cats", Offset: offset, From: tg.User{ID: 42}})
 		fields := receiveTelegramCall(t, calls, "answerInlineQuery")
 		wantNext := ""
 		if offset == "8" {
@@ -310,7 +311,7 @@ func TestGridBackendWaitsForPoolAndPaginatesLocally(t *testing.T) {
 		return search.Page{Results: results, NextOffset: "unused-stream-cursor", Degraded: true}, nil
 	})})
 	h.Route(context.Background(), &tg.Update{Message: &tg.Message{
-		Text: "/search I: cats  and  dogs", MessageThreadID: 7,
+		Text: "/search I: cats  and  dogs", MessageThreadID: 7, IsTopicMessage: true,
 		Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}, From: &tg.User{ID: 123, LanguageCode: "pl"},
 	}})
 	if got.Query != "cats  and  dogs" || !slices.Equal(got.Categories, []search.Category{search.CatImage}) ||
@@ -336,7 +337,7 @@ func TestGridBackendWaitsForPoolAndPaginatesLocally(t *testing.T) {
 	}
 	h.onGridCallback(context.Background(), &tg.CallbackQuery{
 		ID: "page", From: tg.User{ID: 456},
-		Message: &tg.Message{MessageID: 10, MessageThreadID: 7, Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}},
+		Message: &tg.Message{MessageID: 10, MessageThreadID: 7, IsTopicMessage: true, Chat: tg.Chat{ID: -42, Type: tg.ChatSupergroup}},
 	}, tok, "p", 1)
 	receiveTelegramCall(t, calls, "editMessageMedia")
 	if requests != 1 {

@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"image"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,7 +15,6 @@ import (
 
 	"github.com/asterfield-dev/tg"
 
-	"searchy/internal/collage"
 	"searchy/internal/i18n"
 	"searchy/internal/search"
 )
@@ -27,18 +28,24 @@ import (
 const (
 	gridPageSize = 10
 	gridPrefix   = "g"
-)
 
-// gridSession is the transient, in-memory state behind one search's buttons.
-// pages memoizes already-rendered page JPEGs so paging back (or a double-tap)
-// doesn't re-download covers and re-encode the collage. Bounded: at most
-// ceil(len(results)/gridPageSize) ≤ 5 entries per session.
-type gridSession struct {
-	results []search.MediaResult
-	lang    string
-	mu      sync.Mutex
-	pages   map[int][]byte
-}
+	// maxEchoedQuery keeps "nothing found for ..." under Telegram's limit for a
+	// message, which a pasted wall of text would exceed.
+	maxEchoedQuery = 200
+
+	// pickDeadline bounds the downloads behind one picked item, all of them
+	// together. originalDeadline is the part an unchecked original may use.
+	//
+	// The previews are downloaded alongside, so when the original's time is up
+	// one of them goes out at once: a dead host costs four seconds, not eight.
+	// Four seconds carry five megabytes at 10 Mbit/s, which is most originals. A
+	// host slower than that leaves the user looking at nothing for a gain they
+	// may not notice. The rest is for the preview of a slow connection.
+	pickDeadline     = 8 * time.Second
+	originalDeadline = 4 * time.Second
+	// bindTimeout bounds tying a download button to the message that carries it.
+	bindTimeout = 5 * time.Second
+)
 
 // newToken returns a short, URL-safe id for a grid session (used in callback
 // data, so it must stay well under Telegram's 64-byte limit).
@@ -82,8 +89,7 @@ func (h *Handlers) runGridSearch(ctx context.Context, chatID int64, threadID int
 		return
 	}
 
-	// Tell the chat we're working ("…is sending a photo").
-	_ = h.api.SendChatAction(ctx, chatID, threadID, tg.ChatActionUploadPhoto)
+	defer h.announce(ctx, chatID, threadID, tg.ChatActionUploadPhoto)()
 
 	sctx, cancel := context.WithTimeout(ctx, h.requestTimeout)
 	start := time.Now()
@@ -108,183 +114,223 @@ func (h *Handlers) runGridSearch(ctx context.Context, chatID int64, threadID int
 	}
 
 	if len(results) == 0 {
-		h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "search.nothing", "query", escapeHTML(q)))
+		h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "search.nothing", "query", escapeHTML(clipRunes(q, maxEchoedQuery))))
 		return
 	}
 
 	tok := newToken()
-	h.grids.Add(tok, &gridSession{results: results, lang: lang})
-	h.sendGridPage(ctx, chatID, threadID, tok, 0)
+	sess := newGridSession(ctx, results, lang)
+	h.grids.Add(tok, sess)
+	h.sendGrid(ctx, chatID, threadID, tok, sess)
 }
 
-// sendGridPage renders page `page` of a session and posts it as a NEW photo.
-func (h *Handlers) sendGridPage(ctx context.Context, chatID int64, threadID int, tok string, page int) {
-	sess, ok := h.grids.Get(tok)
-	if !ok {
-		return
-	}
-	img, ok := h.renderGrid(ctx, chatID, threadID, sess, page)
-	if !ok {
-		h.replyRetry(ctx, chatID, threadID, sess.lang, i18n.T(sess.lang, "load.failed"))
-		return
-	}
-	_, err := h.api.SendPhoto(ctx, chatID,
-		tg.InputFileUpload{Filename: "results.jpg", Data: bytes.NewReader(img)},
-		tg.CaptionOptions{
+// sendGrid posts the first page of a session as a new photo.
+func (h *Handlers) sendGrid(ctx context.Context, chatID int64, threadID int, tok string, sess *gridSession) {
+	page, picture := h.awaitPage(ctx, sess, 0)
+	err := errNoPicture
+	if picture != nil {
+		var sent tg.Message
+		sent, err = h.api.SendPhoto(ctx, chatID, picture, tg.CaptionOptions{
 			ThreadID: threadID,
-			Caption:  gridCaption(sess.lang, page, len(sess.results)),
-			Markup:   gridKeyboard(sess.lang, tok, page, len(sess.results)),
+			Caption:  gridCaption(sess.lang, 0, len(sess.results)),
+			Markup:   gridKeyboard(sess.lang, tok, 0, len(sess.results)),
 		})
-	if err != nil {
-		h.log.Warn("sendPhoto (grid) failed", "err", err)
-	}
-}
-
-// editGridPage re-renders a different page and swaps it into the existing photo
-// message in place (used by the ◀ / Next buttons). EditMessageMedia inherits the
-// original message's topic, so only the in-flight chat action needs threadID.
-func (h *Handlers) editGridPage(ctx context.Context, chatID, msgID int64, threadID int, tok string, page int) {
-	sess, ok := h.grids.Get(tok)
-	if !ok {
-		return
-	}
-	img, ok := h.renderGrid(ctx, chatID, threadID, sess, page)
-	if !ok {
-		return
-	}
-	// A double-tap re-rendering the same page reads as success: the client
-	// treats "message is not modified" as one.
-	err := h.api.EditMessageMedia(ctx, chatID, msgID, tg.InputMediaPhoto{
-		Media:   tg.InputFileUpload{Filename: "grid.jpg", Data: bytes.NewReader(img)},
-		Caption: gridCaption(sess.lang, page, len(sess.results)),
-	}, gridKeyboard(sess.lang, tok, page, len(sess.results)))
-	if err != nil {
-		h.log.Warn("editMessageMedia (grid) failed", "err", err)
-	}
-}
-
-// renderGrid downloads the covers for one page and composes the collage. It
-// re-announces the upload action because download+encode can take a few seconds.
-func (h *Handlers) renderGrid(ctx context.Context, chatID int64, threadID int, sess *gridSession, page int) ([]byte, bool) {
-	total := len(sess.results)
-	startIdx := page * gridPageSize
-	if startIdx >= total {
-		return nil, false
-	}
-
-	// Serve a memoized page (paging back, or a double-tap) without re-downloading
-	// covers or re-encoding the collage.
-	sess.mu.Lock()
-	if cached, ok := sess.pages[page]; ok {
-		sess.mu.Unlock()
-		return cached, true
-	}
-	sess.mu.Unlock()
-
-	endIdx := startIdx + gridPageSize
-	if endIdx > total {
-		endIdx = total
-	}
-	pageResults := sess.results[startIdx:endIdx]
-
-	// Only announce the upload when there's real work to do (cache misses).
-	_ = h.api.SendChatAction(ctx, chatID, threadID, tg.ChatActionUploadPhoto)
-
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	covers := h.fetchCovers(dctx, pageResults)
-	cancel()
-
-	cells := make([]collage.Cell, len(pageResults))
-	for i, r := range pageResults {
-		cells[i] = collage.Cell{
-			Data:    covers[i],
-			IsVideo: r.Category == search.CatVideo,
-			Number:  startIdx + i + 1,
+		if err == nil {
+			sess.pageShown(0, page, sent.Photo)
+			h.warmPage(sess, 1)
+			return
 		}
 	}
-	img, err := collage.Render(cells)
-	if err != nil {
-		h.log.Warn("collage render failed", "err", err)
-		return nil, false
+	h.grids.Remove(tok) // no message carries its buttons
+	if ctx.Err() == nil {
+		h.log.Warn("sendPhoto (grid) failed", "err", err)
+		h.replyRetry(ctx, chatID, threadID, sess.lang, i18n.T(sess.lang, "load.failed"))
 	}
-
-	sess.mu.Lock()
-	if sess.pages == nil {
-		sess.pages = make(map[int][]byte)
-	}
-	sess.pages[page] = img
-	sess.mu.Unlock()
-	return img, true
 }
 
-// sendGridPick sends a single chosen item full: an image as a photo, a video as
-// a cover card with Open/Download buttons (same card as inline/DM video).
+// editGridPage swaps another page into the existing photo message (the ◀ / Next
+// buttons). The message keeps its topic, so only the chat action needs threadID.
+func (h *Handlers) editGridPage(ctx context.Context, chatID, msgID int64, threadID int, tok string, sess *gridSession, page int) {
+	defer h.announce(ctx, chatID, threadID, tg.ChatActionUploadPhoto)()
+	for retried := false; ; retried = true {
+		rendered, picture := h.awaitPage(ctx, sess, page)
+		if picture == nil {
+			return
+		}
+		edited, err := h.api.EditMessageMediaMessage(ctx, chatID, msgID, tg.InputMediaPhoto{
+			Media:   picture,
+			Caption: gridCaption(sess.lang, page, len(sess.results)),
+		}, gridKeyboard(sess.lang, tok, page, len(sess.results)))
+		switch {
+		case err == nil:
+			sess.pageShown(page, rendered, edited.Photo)
+			h.warmPage(sess, page+1)
+		case tg.IsMessageNotModified(err): // a double tap: the page is already there
+		case tg.IsInvalidFileID(err) && !retried:
+			sess.forgetPage(page, rendered) // Telegram lost the file: upload it anew
+			continue
+		case ctx.Err() == nil && !tg.IsMessageGone(err):
+			h.log.Warn("editMessageMedia (grid) failed", "err", err)
+		}
+		return
+	}
+}
+
+// announce shows a chat action until the returned stop is called. It never makes
+// the work wait: the action is a courtesy, and Telegram can take its time.
+func (h *Handlers) announce(ctx context.Context, chatID int64, threadID int, action string) (stop func()) {
+	ctx, stop = context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(4 * time.Second) // Telegram shows an action for five
+		defer ticker.Stop()
+		for {
+			if err := h.api.SendChatAction(ctx, chatID, threadID, action); err != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return stop
+}
+
+var errNoPicture = errors.New("no picture could be downloaded")
+
+// photoSource is one place to get a picked picture from, and how long the
+// download may take.
+type photoSource struct {
+	url    string
+	within time.Duration
+}
+
+// imageSources lists where a picked image can come from, the best first. The
+// original is unchecked: its host may be dead, slow or serve something else.
+func imageSources(r search.MediaResult) []photoSource {
+	original := r.OriginalURL
+	if r.OriginalWidth > 0 && r.OriginalHeight > 0 && !photoFits(r.OriginalWidth, r.OriginalHeight) {
+		original = "" // Telegram would refuse it after a download of megabytes
+	}
+	var sources []photoSource
+	for _, url := range distinctURLs(original, r.MediaURL, r.ThumbURL) {
+		within := pickDeadline
+		if url == original {
+			within = originalDeadline
+		}
+		sources = append(sources, photoSource{url, within})
+	}
+	return sources
+}
+
+// sendBestPhoto sends the first of the pictures that can be downloaded and that
+// Telegram takes. All of them are fetched at once: the later ones are light, and
+// a dead original should not cost its time and then another download.
+func (h *Handlers) sendBestPhoto(ctx context.Context, chatID int64, sources []photoSource, opts tg.CaptionOptions) (tg.Message, error) {
+	allCtx, cancel := context.WithTimeout(ctx, pickDeadline)
+	defer cancel()
+	pictures := make([]chan []byte, len(sources))
+	for i, source := range sources {
+		pictures[i] = make(chan []byte, 1)
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(allCtx, source.within)
+			defer cancel()
+			data, _ := h.media.fetch(fetchCtx, source.url, maxPhotoBytes)
+			pictures[i] <- data
+		}()
+	}
+	err := errNoPicture
+	for _, picture := range pictures {
+		data := <-picture
+		if !telegramPhoto(data) {
+			continue
+		}
+		var sent tg.Message
+		sent, err = h.api.SendPhoto(ctx, chatID, tg.InputFileUpload{Filename: "photo.jpg", Data: bytes.NewReader(data)}, opts)
+		if err == nil || !refusedRequest(err) {
+			// After a timeout the photo may be in the chat already. Sending the
+			// next one could post it twice.
+			return sent, err
+		}
+	}
+	return tg.Message{}, err
+}
+
+// telegramPhoto reports whether data is a picture sendPhoto takes. A look at the
+// header is cheaper than an upload of megabytes that comes back refused. The
+// collage package registers the decoders.
+func telegramPhoto(data []byte) bool {
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	return err == nil && photoFits(config.Width, config.Height)
+}
+
+// refusedRequest reports that Telegram turned a request down for what is in it,
+// so the same request with another picture may pass.
+func refusedRequest(err error) bool {
+	var apiErr *tg.APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.HTTPStatus() == http.StatusBadRequest || apiErr.HTTPStatus() == http.StatusRequestEntityTooLarge)
+}
+
+// sendGridPick sends one chosen item: an image in full quality, a video as a
+// cover card with Open/Download buttons (the same card as inline).
 func (h *Handlers) sendGridPick(ctx context.Context, chatID int64, threadID int, sess *gridSession, index int, user *tg.User) {
 	if index < 0 || index >= len(sess.results) {
 		return
 	}
 	r := sess.results[index]
-	lang := sess.lang
+	defer h.announce(ctx, chatID, threadID, tg.ChatActionUploadPhoto)()
 
-	_ = h.api.SendChatAction(ctx, chatID, threadID, tg.ChatActionUploadPhoto)
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	switch r.Category {
-	case search.CatVideo:
-		data, ok := h.downloadImage(dctx, r.ThumbURL)
-		if !ok {
-			h.log.Warn("video cover unavailable",
-				"engine", r.Engine,
-				"pool", r.Pool,
-				"host", hostOf(r.ThumbURL),
-			)
-			h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "load.failed"))
-			return
-		}
-
-		token, mintErr := h.mintChatDownload(ctx, user, r, chatID)
-		download := downloadButton{}
-		if mintErr == nil {
-			download.CallbackData = videoCallbackPrefix + token
-		} else if h.vido != nil {
-			h.log.Warn("vido card intent unavailable", "err", mintErr)
-		}
-		kb := videoButtons(r, lang, download)
-		sent, err := h.api.SendPhoto(ctx, chatID,
-			tg.InputFileUpload{Filename: "cover.jpg", Data: bytes.NewReader(data)},
-			tg.CaptionOptions{ThreadID: threadID, Caption: videoCaption(r), Markup: kb})
-		if err != nil {
-			h.log.Warn("sendPhoto (pick video) failed", "err", err)
-			h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "load.failed"))
-			return
-		}
-		if token != "" && sent.MessageID != 0 {
-			if err := h.vido.BindIntentMessage(ctx, token, user.ID, chatID, int(sent.MessageID)); err != nil {
-				h.log.Warn("bind vido card failed", "err", err)
-				// An unbound token is only chat-bound and must not remain on the
-				// card. Keep the source button while removing the unsafe callback.
-				if editErr := h.api.EditMessageReplyMarkup(ctx, chatID, sent.MessageID,
-					videoButtons(r, lang, downloadButton{})); editErr != nil {
-					h.log.Warn("remove unbound vido action failed", "err", editErr)
-				}
-			}
-		}
-	default: // image
-		if data, ok := h.downloadImage(dctx, coverURL(r)); ok {
-			if _, err := h.api.SendPhoto(ctx, chatID,
-				tg.InputFileUpload{Filename: "image.jpg", Data: bytes.NewReader(data)},
-				tg.CaptionOptions{ThreadID: threadID}); err != nil {
-				h.log.Warn("sendPhoto (pick image) failed", "err", err)
-				h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "load.failed"))
-				return
-			}
-		} else {
-			h.replyRetry(ctx, chatID, threadID, lang, i18n.T(lang, "load.failed"))
-			return
-		}
+	var err error
+	if r.Category == search.CatVideo {
+		err = h.sendVideoCard(ctx, chatID, threadID, sess.lang, r, user)
+	} else {
+		_, err = h.sendBestPhoto(ctx, chatID, imageSources(r), tg.CaptionOptions{ThreadID: threadID})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		h.log.Warn("grid pick failed", "category", r.Category, "engine", r.Engine, "pool", r.Pool, "host", hostOf(r.ThumbURL), "err", err)
+		h.replyRetry(ctx, chatID, threadID, sess.lang, i18n.T(sess.lang, "load.failed"))
+		return
 	}
 	h.recordPick(user, r)
+}
+
+func (h *Handlers) sendVideoCard(ctx context.Context, chatID int64, threadID int, lang string, r search.MediaResult, user *tg.User) error {
+	token, err := h.mintChatDownload(ctx, user, r, chatID)
+	download := downloadButton{}
+	if err == nil {
+		download.CallbackData = videoCallbackPrefix + token
+	} else if h.vido != nil && ctx.Err() == nil {
+		h.log.Warn("vido card intent unavailable", "err", err)
+	}
+	var covers []photoSource
+	for _, url := range distinctURLs(r.ThumbURL, r.TileURL) {
+		covers = append(covers, photoSource{url, pickDeadline})
+	}
+	sent, err := h.sendBestPhoto(ctx, chatID, covers, tg.CaptionOptions{
+		ThreadID: threadID, Caption: videoCaption(r), Markup: videoButtons(r, lang, download),
+	})
+	if err != nil {
+		return err
+	}
+	if token == "" || sent.MessageID == 0 {
+		return nil
+	}
+	bindCtx, cancel := context.WithTimeout(ctx, bindTimeout)
+	defer cancel()
+	if err := h.vido.BindIntentMessage(bindCtx, token, user.ID, chatID, int(sent.MessageID)); err != nil {
+		h.log.Warn("bind vido card failed", "err", err)
+		// An unbound token is only chat-bound and must not remain on the
+		// card. Keep the source button while removing the unsafe callback.
+		if err := h.api.EditMessageReplyMarkup(ctx, chatID, sent.MessageID, videoButtons(r, lang, downloadButton{})); err != nil {
+			h.log.Warn("remove unbound vido action failed", "err", err)
+		}
+	}
+	return nil
 }
 
 // onGridCallback routes the grid buttons. Anyone in a group may use them (the
@@ -296,12 +342,14 @@ func (h *Handlers) onGridCallback(ctx context.Context, cq *tg.CallbackQuery, tok
 	}
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
-	threadID := cq.Message.MessageThreadID
+	threadID := topicOf(cq.Message)
 
 	// Close must work even after the session expired/was evicted: it needs only
 	// chatID/msgID from the callback, not the session.
 	if action == "x" {
-		_ = h.api.DeleteMessage(ctx, chatID, msgID)
+		if err := h.api.DeleteMessage(ctx, chatID, msgID); err == nil {
+			h.grids.Remove(tok)
+		}
 		h.answerCB(ctx, cq.ID, "", false)
 		return
 	}
@@ -312,53 +360,26 @@ func (h *Handlers) onGridCallback(ctx context.Context, cq *tg.CallbackQuery, tok
 		return
 	}
 
+	// The answer only stops the button's spinner, so the work does not wait for it.
+	var answered sync.WaitGroup
+	answered.Go(func() { h.answerCB(ctx, cq.ID, "", false) })
+	defer answered.Wait()
 	switch action {
 	case "p":
-		h.answerCB(ctx, cq.ID, "", false)
-		h.editGridPage(ctx, chatID, msgID, threadID, tok, arg)
+		// A modified client can send any number here.
+		if sess.hasPage(arg) {
+			h.editGridPage(ctx, chatID, msgID, threadID, tok, sess, arg)
+		}
 	case "i":
-		h.answerCB(ctx, cq.ID, "", false)
 		h.sendGridPick(ctx, chatID, threadID, sess, arg, &cq.From)
-	default:
-		h.answerCB(ctx, cq.ID, "", false)
 	}
-}
-
-// fetchCovers downloads each result's cover concurrently, aligned by index (nil
-// where a download failed — the collage shows a numbered placeholder tile).
-func (h *Handlers) fetchCovers(ctx context.Context, rs []search.MediaResult) [][]byte {
-	out := make([][]byte, len(rs))
-	var wg sync.WaitGroup
-	for i := range rs {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if data, ok := h.downloadImage(ctx, coverURL(rs[i])); ok {
-				out[i] = data
-			}
-		}(i)
-	}
-	wg.Wait()
-	return out
-}
-
-// coverURL is the best thumbnail to render in a grid cell: the cover for videos,
-// the (CDN) image for photos.
-func coverURL(r search.MediaResult) string {
-	if r.Category == search.CatVideo {
-		return r.ThumbURL
-	}
-	if r.MediaURL != "" {
-		return r.MediaURL
-	}
-	return r.ThumbURL
 }
 
 // gridCaption is the vido-style header above the grid. The page counter has to
 // be interpolated, so it goes through titleCard rather than header, but it is
 // the same title card every panel in this bot draws.
 func gridCaption(lang string, page, total int) string {
-	totalPages := (total + gridPageSize - 1) / gridPageSize
+	totalPages := pageCount(total)
 	return titleCard(
 		i18n.T(lang, "grid.title"),
 		i18n.T(lang, "grid.hint", "page", strconv.Itoa(page+1), "total", strconv.Itoa(totalPages)),
@@ -369,7 +390,7 @@ func gridCaption(lang string, page, total int) string {
 // gridKeyboard builds: rows of numbered buttons (one per item on the page), a
 // nav row (◀ / Next 10), and a Close button.
 func gridKeyboard(lang, tok string, page, total int) *tg.InlineKeyboardMarkup {
-	totalPages := (total + gridPageSize - 1) / gridPageSize
+	totalPages := pageCount(total)
 	startIdx := page * gridPageSize
 	endIdx := startIdx + gridPageSize
 	if endIdx > total {

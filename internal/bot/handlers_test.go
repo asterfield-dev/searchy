@@ -101,7 +101,7 @@ func TestFmtDuration(t *testing.T) {
 }
 
 func TestLangResolveCachesTelegramFallback(t *testing.T) {
-	h := &Handlers{}
+	h := &Handlers{langCache: newLangCache()}
 	u := &tg.User{ID: 42, LanguageCode: "ru-RU"}
 
 	if got := h.langResolve(context.Background(), u); got != "ru" {
@@ -111,7 +111,7 @@ func TestLangResolveCachesTelegramFallback(t *testing.T) {
 	if got := h.langResolve(context.Background(), u); got != "ru" {
 		t.Fatalf("cached langResolve() = %q, want ru", got)
 	}
-	if _, ok := h.langCache.Load(u.ID); !ok {
+	if _, ok := h.langCache.Get(u.ID); !ok {
 		t.Fatal("Telegram fallback language was not cached")
 	}
 	if got := h.langResolve(context.Background(), nil); got != i18n.DefaultLang {
@@ -123,7 +123,7 @@ func TestLangResolveCachesTelegramFallback(t *testing.T) {
 // leaving the choice in the language cache would keep answering in it until the
 // process restarted, whatever core says.
 func TestClearLanguageRestoresTheTelegramHint(t *testing.T) {
-	h := &Handlers{}
+	h := &Handlers{langCache: newLangCache()}
 	u := &tg.User{ID: 42, LanguageCode: "ru-RU"}
 
 	h.setLanguage(u.ID, "ja", core.SourceManual)
@@ -132,7 +132,7 @@ func TestClearLanguageRestoresTheTelegramHint(t *testing.T) {
 	}
 
 	h.clearLanguage(context.Background(), u.ID)
-	if _, ok := h.langCache.Load(u.ID); ok {
+	if _, ok := h.langCache.Get(u.ID); ok {
 		t.Fatal("the manual pick is still cached after Follow Telegram")
 	}
 	if got := h.langResolve(context.Background(), u); got != "ru" {

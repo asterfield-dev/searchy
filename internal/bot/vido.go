@@ -43,44 +43,53 @@ func (h *Handlers) inlineDownloadURLs(ctx context.Context, user *tg.User, result
 	bridgeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var mu sync.Mutex
+	var wanted, failed int
+	var firstErr error
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for _, result := range results {
 		if result.Category != search.CatVideo || result.PageURL == "" {
 			continue
 		}
-		result := result
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wanted++
+		wg.Go(func() {
+			var token string
+			var err error
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
+				token, err = h.vido.MintIntent(bridgeCtx, vidobridge.Intent{
+					OwnerUserID:   user.ID,
+					Kind:          "video",
+					DeliveryMode:  "vido_dm",
+					SourceURL:     result.PageURL,
+					Platform:      hostOf(result.PageURL),
+					SourceSurface: "searchy_inline",
+					Username:      user.Username,
+					FirstName:     user.FirstName,
+					LastName:      user.LastName,
+					TelegramLang:  user.LanguageCode,
+				})
+				<-sem
 			case <-bridgeCtx.Done():
-				return
-			}
-			token, err := h.vido.MintIntent(bridgeCtx, vidobridge.Intent{
-				OwnerUserID:   user.ID,
-				Kind:          "video",
-				DeliveryMode:  "vido_dm",
-				SourceURL:     result.PageURL,
-				Platform:      hostOf(result.PageURL),
-				SourceSurface: "searchy_inline",
-				Username:      user.Username,
-				FirstName:     user.FirstName,
-				LastName:      user.LastName,
-				TelegramLang:  user.LanguageCode,
-			})
-			if err != nil {
-				h.log.Warn("vido inline intent unavailable", "err", err)
-				return
+				err = bridgeCtx.Err()
 			}
 			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
 			urls[result.ID] = vidobridge.DeepLink(h.vidoBotUsername, token)
-			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
+	// One line per answer, and none when the user typed on and nobody will see it.
+	if failed > 0 && ctx.Err() == nil {
+		h.log.Warn("vido inline links unavailable", "failed", failed, "wanted", wanted, "err", firstErr)
+	}
 	return urls
 }
 
@@ -126,7 +135,7 @@ func (h *Handlers) onDownloadCallback(ctx context.Context, cq *tg.CallbackQuery,
 		Token:      token,
 		ActorID:    cq.From.ID,
 		ChatID:     msg.Chat.ID,
-		ThreadID:   msg.MessageThreadID,
+		ThreadID:   topicOf(msg),
 		MessageID:  int(msg.MessageID),
 		RequestKey: kind + ":" + cq.ID,
 	})
@@ -171,52 +180,89 @@ func (h *Handlers) onDownloadCallback(ctx context.Context, cq *tg.CallbackQuery,
 		return
 	}
 	if state.Status == "failed" || state.Status == "delivery_unknown" {
+		// The reason comes from a second lookup. Without one the job has failed
+		// all the same: nothing is in progress, and there is nothing to watch.
 		stageCtx, stageCancel := context.WithTimeout(ctx, 3*time.Second)
-		current, stageErr := h.vido.JobStage(stageCtx, state.JobID)
+		current, _ := h.vido.JobStage(stageCtx, state.JobID)
 		stageCancel()
-		if stageErr == nil && current.MessageKey != "" {
-			h.answerCB(ctx, cq.ID, i18n.T(lang, searchyDownloadErrorKey(current.MessageKey)), true)
-			return
-		}
+		h.answerCB(ctx, cq.ID, i18n.T(lang, searchyDownloadErrorKey(current.MessageKey)), true)
+		return
 	}
 	text := i18n.T(lang, "download.queued")
 	if state.Status != "queued" {
 		text = i18n.T(lang, "download.in_progress")
 	}
 	h.answerCB(ctx, cq.ID, text, false)
-	h.watchDownload(state.JobID, msg.Chat.ID, msg.MessageThreadID, int(msg.MessageID), token, &cq.From)
+	h.watchDownload(ctx, state.JobID, msg.Chat.ID, topicOf(msg))
 }
 
-func (h *Handlers) watchDownload(jobID, chatID int64, threadID, originMessageID int, token string, user *tg.User) {
-	if _, loaded := h.jobWatch.LoadOrStore(jobID, struct{}{}); loaded {
+// jobWatches is the set of vido jobs whose progress shows as a chat action.
+type jobWatches struct {
+	mu   sync.Mutex
+	jobs map[int64]struct{}
+}
+
+// maxJobWatches bounds the pollers. A job past it is still delivered, only
+// without the "sending video" hint.
+const maxJobWatches = 256
+
+func (w *jobWatches) begin(jobID int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, watched := w.jobs[jobID]; watched || len(w.jobs) >= maxJobWatches {
+		return false
+	}
+	if w.jobs == nil {
+		w.jobs = make(map[int64]struct{})
+	}
+	w.jobs[jobID] = struct{}{}
+	return true
+}
+
+func (w *jobWatches) end(jobID int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.jobs, jobID)
+}
+
+const (
+	watchInterval = 4 * time.Second
+	// maxWatchFailures is how many failed polls in a row end a watch. The
+	// notification worker reports the outcome either way.
+	maxWatchFailures = 5
+)
+
+// watchDownload keeps a chat action up while vido works on a job. Everything a
+// user has to learn about the job comes from the durable delivery and
+// notification workers, so this may stop at any time.
+func (h *Handlers) watchDownload(ctx context.Context, jobID, chatID int64, threadID int) {
+	if !h.watches.begin(jobID) {
 		return
 	}
 	go func() {
-		defer h.jobWatch.Delete(jobID)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+		defer h.watches.end(jobID)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 		defer cancel()
-		ticker := time.NewTicker(4 * time.Second)
+		ticker := time.NewTicker(h.watchInterval)
 		defer ticker.Stop()
-		for {
+		for failures := 0; ; {
 			state, err := h.vido.JobStage(ctx, jobID)
-			if err != nil {
-				h.log.Warn("vido job stage unavailable", "job_id", jobID, "err", err)
-				select {
-				case <-ctx.Done():
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil:
+				if failures++; failures == maxWatchFailures {
+					h.log.Warn("vido job stage unavailable", "job_id", jobID, "failures", failures, "err", err)
 					return
-				case <-ticker.C:
-					continue
+				}
+			case state.Status == "failed" || state.Status == "delivery_unknown" || state.Status == "delivered":
+				return
+			default:
+				failures = 0
+				if err := h.api.SendChatAction(ctx, chatID, threadID, stageChatAction(state.ActivityStage)); telegramDefiniteFailure(err) {
+					return // the bot was removed from the chat, or the topic is closed
 				}
 			}
-			switch state.Status {
-			case "failed", "delivery_unknown":
-				// A durable notification worker owns terminal UI so restart or a
-				// transient core error cannot lose the failure/retry control.
-				return
-			case "delivered":
-				return
-			}
-			_ = h.api.SendChatAction(ctx, chatID, threadID, stageChatAction(state.ActivityStage))
 			select {
 			case <-ctx.Done():
 				return

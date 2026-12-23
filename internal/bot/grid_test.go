@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,9 +37,9 @@ func TestSendGridPickRejectsVideoWithoutCover(t *testing.T) {
 	defer api.Close()
 
 	h := &Handlers{
-		api:        newTestClient(t, api.URL),
-		httpClient: http.DefaultClient,
-		log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		api:   newTestClient(t, api.URL),
+		media: loopbackMedia(),
+		log:   discardLogger(),
 	}
 	h.sendGridPick(context.Background(), 42, 0, &gridSession{
 		lang: "ru",
@@ -81,9 +80,9 @@ func TestSendGridPickSendsVideoOnlyAsPhotoCard(t *testing.T) {
 	defer api.Close()
 
 	h := &Handlers{
-		api:        newTestClient(t, api.URL),
-		httpClient: http.DefaultClient,
-		log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		api:   newTestClient(t, api.URL),
+		media: loopbackMedia(),
+		log:   discardLogger(),
 	}
 	h.sendGridPick(context.Background(), 42, 0, &gridSession{
 		lang: "ru",
@@ -104,16 +103,36 @@ func TestSendGridPickSendsVideoOnlyAsPhotoCard(t *testing.T) {
 
 // telegramTestServer stubs the Bot API and hands each call to inspect. The
 // client posts JSON for everything except an upload, so both shapes are
-// flattened into the same map of parameters.
+// flattened into the same map of parameters. An uploaded file is in there under
+// "file:" and its field name.
 func telegramTestServer(t *testing.T, inspect func(method string, fields map[string]string)) *httptest.Server {
+	t.Helper()
+	return telegramReplyServer(t, func(method string, fields map[string]string) (int, string) {
+		inspect(method, fields)
+		return http.StatusOK, ""
+	})
+}
+
+// telegramReplyServer is telegramTestServer with a say in the answer: a status
+// other than 200 refuses the call with that description.
+func telegramReplyServer(t *testing.T, reply func(method string, fields map[string]string) (status int, description string)) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method := strings.TrimPrefix(r.URL.Path, "/bot"+testToken+"/")
-		inspect(method, telegramRequestFields(t, r))
+		status, description := reply(method, telegramRequestFields(t, r))
 		w.Header().Set("Content-Type", "application/json")
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":%q}`, status, description)
+			return
+		}
+		const message = `{"message_id":10,"date":0,"chat":{"id":42,"type":"private"},
+			"photo":[{"file_id":"small-file"},{"file_id":"large-file"}]}`
 		switch method {
-		case "sendPhoto", "sendMessage":
-			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":10,"date":0,"chat":{"id":42,"type":"private"}}}`)
+		case "sendPhoto", "sendMessage", "editMessageMedia", "sendVideo", "sendAudio", "sendDocument":
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":%s}`, message)
+		case "sendMediaGroup":
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":[%s,%s]}`, message, message)
 		default:
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		}
@@ -132,6 +151,16 @@ func telegramRequestFields(t *testing.T, r *http.Request) map[string]string {
 			if len(values) > 0 {
 				fields[name] = values[0]
 			}
+		}
+		for name, files := range r.MultipartForm.File {
+			file, err := files[0].Open()
+			if err != nil {
+				t.Errorf("open uploaded %s: %v", name, err)
+				continue
+			}
+			data, _ := io.ReadAll(file)
+			_ = file.Close()
+			fields["file:"+name] = string(data)
 		}
 		return fields
 	}

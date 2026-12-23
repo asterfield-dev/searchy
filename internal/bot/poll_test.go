@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"searchy/internal/search"
 )
 
 // A poll must confirm the batch it just received, or Telegram redelivers it
@@ -151,6 +154,52 @@ func TestRunDispatchesUpdatesToTheRouter(t *testing.T) {
 	case <-finished:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run never returned after its context was cancelled")
+	}
+}
+
+// Telegram delivers an update again when the bot dies on it, so one that panics
+// must not take the process down.
+func TestRunSurvivesAPanickingUpdate(t *testing.T) {
+	var polls atomic.Int32
+	answered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/answerInlineQuery"):
+			close(answered)
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case polls.Add(1) <= 2:
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":[{"update_id":%d,"inline_query":{"id":"q","query":"%s","from":{"id":%d}}}]}`,
+				polls.Load(), []string{"secret", "cats"}[polls.Load()-1], polls.Load())
+		default:
+			<-r.Context().Done()
+		}
+	}))
+	defer server.Close()
+	logs := &logBuffer{}
+	h := NewHandlers(Options{
+		Telegram: newTestClient(t, server.URL), Logger: logs.logger(), Workers: 1, MaxResults: 5, RequestTimeout: time.Second,
+		Backend: backendFunc(func(_ context.Context, req search.PageRequest) (search.Page, error) {
+			if req.Query == "secret" {
+				panic("cannot search for " + req.Query)
+			}
+			return search.Page{}, nil
+		}),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runInBackground(t, h, ctx)
+	select {
+	case <-answered:
+	case <-time.After(3 * time.Second):
+		t.Error("the query after the panic was not answered")
+	}
+	cancel()
+	<-done
+	if lines := logs.lines(t, "panic"); len(lines) != 1 || lines[0]["reason"] != "string" {
+		t.Errorf("panic log = %v", lines)
+	}
+	if strings.Contains(logs.String(), "secret") {
+		t.Error("the log quotes the query")
 	}
 }
 

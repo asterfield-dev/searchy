@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -20,6 +19,7 @@ import (
 
 	"searchy/internal/core"
 	"searchy/internal/db"
+	"searchy/internal/httpx"
 	"searchy/internal/i18n"
 	"searchy/internal/search"
 	vidobridge "searchy/internal/vido"
@@ -35,10 +35,11 @@ type resultMeta struct {
 
 type Handlers struct {
 	backend         search.Backend
+	ahead           search.AheadBackend // the same backend, if it can search ahead
 	api             *tg.Client
 	deb             *debouncer
 	log             *slog.Logger
-	httpClient      *http.Client
+	media           *mediaFetcher
 	store           *db.Store
 	core            *core.Core
 	vido            *vidobridge.Bridge
@@ -54,12 +55,21 @@ type Handlers struct {
 	// wait before the next one. It is a field so a test can watch the loop
 	// recover without sleeping for whole seconds.
 	pollBackoffStep time.Duration
+	watchInterval   time.Duration // the same for watchDownload
 
-	langCache  sync.Map // userID(int64) -> language(string)
+	langCache  *lru.LRU[int64, string] // user id -> language
 	resultMeta *lru.LRU[string, resultMeta]
 	grids      *lru.LRU[string, *gridSession] // token -> DM/group grid state
+	warming    chan struct{}                  // slots for pages rendered ahead
 	statsCache *statsCache                    // snapshot cache for /stats panels
-	jobWatch   sync.Map                       // jobID(int64) -> struct{}
+	watches    jobWatches                     // vido jobs that show a chat action
+}
+
+// newLangCache keeps the languages of recent users. The entries expire so that
+// a language set in another bot, or missed while core was down, is picked up
+// without a restart.
+func newLangCache() *lru.LRU[int64, string] {
+	return lru.NewLRU[int64, string](8192, nil, 30*time.Minute)
 }
 
 type Options struct {
@@ -67,7 +77,7 @@ type Options struct {
 	Aggregator      *search.Aggregator
 	Telegram        *tg.Client
 	Logger          *slog.Logger
-	HTTPClient      *http.Client
+	HTTPClient      *http.Client // unused: found media goes through the bot's own guarded client
 	Store           *db.Store
 	Core            *core.Core
 	Vido            *vidobridge.Bridge
@@ -87,12 +97,14 @@ func NewHandlers(o Options) *Handlers {
 	if backend == nil {
 		backend = search.LegacyBackend{Aggregator: o.Aggregator, Shared: true}
 	}
+	ahead, _ := backend.(search.AheadBackend)
 	return &Handlers{
 		backend:         backend,
+		ahead:           ahead,
 		api:             o.Telegram,
 		deb:             newDebouncer(o.DebounceDelay),
 		log:             o.Logger,
-		httpClient:      o.HTTPClient,
+		media:           &mediaFetcher{client: httpx.NewPublic()},
 		store:           o.Store,
 		core:            o.Core,
 		vido:            o.Vido,
@@ -103,10 +115,12 @@ func NewHandlers(o Options) *Handlers {
 		inlineCacheTime: o.InlineCacheTime,
 		workers:         updateWorkers(o.Workers),
 		requestTimeout:  o.RequestTimeout,
+		watchInterval:   watchInterval,
+		langCache:       newLangCache(),
 		resultMeta:      lru.NewLRU[string, resultMeta](8192, nil, time.Hour),
-		// Sessions now memoize rendered page JPEGs, so cap the count to bound memory
-		// (worst case ~5 pages × ~200 KB each per live session).
-		grids:      lru.NewLRU[string, *gridSession](1024, nil, time.Hour),
+		// A session keeps the picture of a page only until Telegram has it.
+		grids:      lru.NewLRU(1024, func(_ string, s *gridSession) { s.cancel() }, time.Hour),
+		warming:    make(chan struct{}, maxWarming),
 		statsCache: newStatsCache(statsTTL(o.StatsCacheTTL)),
 	}
 }
@@ -126,7 +140,7 @@ func (h *Handlers) SetBotUsername(u string) { h.botUsername = u }
 func (h *Handlers) Route(ctx context.Context, update *tg.Update) {
 	switch {
 	case update.InlineQuery != nil:
-		h.onInline(ctx, update.InlineQuery)
+		h.onInline(ctx, update.UpdateID, update.InlineQuery)
 	case update.ChosenInlineResult != nil:
 		h.onChosen(update.ChosenInlineResult)
 	case update.Callback != nil:
@@ -138,13 +152,27 @@ func (h *Handlers) Route(ctx context.Context, update *tg.Update) {
 
 // ---- inline search ----
 
-func (h *Handlers) onInline(ctx context.Context, iq *tg.InlineQuery) {
+// isContinuation reports whether an inline query asks for more of a result list
+// the user already sees. Clearing the query is a new request even if the client
+// sends an old offset with it.
+func isContinuation(iq *tg.InlineQuery) bool {
+	if iq.Offset == "" {
+		return false
+	}
+	_, q := parseQuery(iq.Query)
+	return q != ""
+}
+
+// onInline answers one inline query. order is the Telegram update id, which says
+// which of a user's queries is the newest.
+func (h *Handlers) onInline(ctx context.Context, order int64, iq *tg.InlineQuery) {
 	if iq.From.ID == 0 { // malformed update — From is required for debounce/analytics
 		return
 	}
 	start := time.Now()
-	dctx, dcancel, ok := h.deb.gate(ctx, iq.From.ID)
-	defer dcancel()
+	continuation := isContinuation(iq)
+	dctx, release, ok := h.deb.gate(ctx, iq.From.ID, order, continuation)
+	defer release()
 	if !ok {
 		return // superseded while typing
 	}
@@ -156,10 +184,7 @@ func (h *Handlers) onInline(ctx context.Context, iq *tg.InlineQuery) {
 		return
 	}
 	cats, q := parseQuery(iq.Query)
-	if strings.TrimSpace(q) == "" {
-		if dctx.Err() != nil {
-			return
-		}
+	if q == "" {
 		// Completed partial searches can keep an owner lease after their handler
 		// returns. An empty request revokes it without starting another search.
 		_, _ = h.backend.SearchPage(dctx, search.PageRequest{UserID: iq.From.ID, Scope: "inline"})
@@ -170,37 +195,49 @@ func (h *Handlers) onInline(ctx context.Context, iq *tg.InlineQuery) {
 		return
 	}
 
-	sctx, cancel := context.WithTimeout(dctx, h.requestTimeout)
-	defer cancel()
-	page, err := h.backend.SearchPage(sctx, search.PageRequest{
+	request := search.PageRequest{
 		Query: q, Categories: cats, Language: search.SearchLanguage(lang),
 		Offset: iq.Offset, UserID: iq.From.ID, Scope: "inline", Limit: min(h.maxResults, 24),
-	})
+	}
+	if h.ahead != nil && !continuation {
+		h.ahead.SearchAhead(request) // returns at once; the backend decides whether to act
+	}
+	sctx, cancel := context.WithTimeout(dctx, h.requestTimeout)
+	defer cancel()
+	searchStart := time.Now()
+	page, err := h.backend.SearchPage(sctx, request)
+	searchTime := time.Since(searchStart)
 	if dctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return // superseded by a newer query
 	}
 	if err != nil {
-		h.answer(dctx, iq.ID, searchErrorResult(lang, err), "", 1)
-		if iq.Offset == "" {
-			h.recordSearch(&iq.From, categoryStr(cats), 0, int(time.Since(start).Milliseconds()), "inline")
+		total := time.Since(start)
+		if !continuation {
+			h.recordSearch(&iq.From, categoryStr(cats), 0, int(total.Milliseconds()), "inline")
 		}
+		answerTime := h.answer(dctx, iq.ID, searchErrorResult(lang, err), "", 1)
+		h.log.Info("inline", "continuation", continuation, "failed", searchFailure(err),
+			"ms", total.Milliseconds(), "search_ms", searchTime.Milliseconds(), "answer_ms", answerTime.Milliseconds())
 		return
 	}
 
-	downloadURLs := h.inlineDownloadURLs(dctx, &iq.From, page.Results)
+	results := inlineReady(page.Results)
+	linksStart := time.Now()
+	downloadURLs := h.inlineDownloadURLs(dctx, &iq.From, results)
+	linksTime := time.Since(linksStart)
 	if dctx.Err() != nil {
 		return
 	}
-	inline := buildInlineResults(page.Results, lang, downloadURLs)
-	h.cacheMeta(page.Results) // so chosen_inline_result can record what was sent
-	h.log.Info("inline", "continuation", iq.Offset != "", "results", len(inline), "degraded", page.Degraded, "ms", time.Since(start).Milliseconds())
+	inline := buildInlineResults(results, lang, downloadURLs)
+	h.cacheMeta(results) // so chosen_inline_result can record what was sent
+	total := time.Since(start)
 
-	if iq.Offset == "" {
-		h.recordSearch(&iq.From, categoryStr(cats), len(inline), int(time.Since(start).Milliseconds()), "inline")
+	if !continuation {
+		h.recordSearch(&iq.From, categoryStr(cats), len(inline), int(total.Milliseconds()), "inline")
 		h.touchCore(&iq.From, nil) // inline has no chat context → DM/0 presence rollup
 	}
 
-	if len(inline) == 0 && iq.Offset == "" {
+	if len(inline) == 0 && !continuation {
 		inline = emptyResult(lang, q)
 	}
 	cacheTime := h.inlineCacheTime
@@ -208,11 +245,39 @@ func (h *Handlers) onInline(ctx context.Context, iq *tg.InlineQuery) {
 		// tg's zero means Telegram's 300s default, so send an explicit short TTL.
 		cacheTime = 1
 	}
-	h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
+	answerTime := h.answer(dctx, iq.ID, inline, page.NextOffset, cacheTime)
+	// ms runs from the update to the finished answer. answer_ms, the call that
+	// delivers it, comes on top. What search_ms and links_ms leave of ms went to
+	// the debounce delay and the language lookup.
+	h.log.Info("inline", "continuation", continuation, "results", len(results), "dropped", len(page.Results)-len(results),
+		"degraded", page.Degraded, "ahead", page.Ahead, "ms", total.Milliseconds(), "search_ms", searchTime.Milliseconds(),
+		"links_ms", linksTime.Milliseconds(), "answer_ms", answerTime.Milliseconds())
 }
 
-func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQueryResult, next string, cacheTime int) {
-	err := h.api.AnswerInlineQuery(ctx, id, tg.InlineAnswer{
+// searchFailure names a failed search for the log, never quoting the error: a
+// backend's message can carry the query.
+func searchFailure(err error) string {
+	switch {
+	case errors.Is(err, search.ErrExpiredCursor):
+		return "expired"
+	case errors.Is(err, search.ErrUnavailable):
+		return "unavailable"
+	default:
+		return search.FailureReason(err)
+	}
+}
+
+// inlineAnswerTimeout bounds the answer, retries included. Telegram drops a
+// query it got no answer to within seconds, so waiting longer only holds a
+// worker.
+const inlineAnswerTimeout = 10 * time.Second
+
+// answer sends an inline answer and returns how long that took.
+func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQueryResult, next string, cacheTime int) time.Duration {
+	start := time.Now()
+	actx, cancel := context.WithTimeout(ctx, inlineAnswerTimeout)
+	defer cancel()
+	err := h.api.AnswerInlineQuery(actx, id, tg.InlineAnswer{
 		Results:    results,
 		NextOffset: next,
 		CacheTime:  cacheTime,
@@ -220,16 +285,17 @@ func (h *Handlers) answer(ctx context.Context, id string, results []tg.InlineQue
 		// to them, so a shared cache entry would hand one user another's.
 		IsPersonal: true,
 	})
-	if err != nil {
+	if err != nil && ctx.Err() == nil { // not when a newer query cancelled this one
 		h.log.Warn("answerInlineQuery failed", "err", err)
 	}
+	return time.Since(start)
 }
 
 // onChosen records which result the user actually sent (needs inline feedback
 // enabled in @BotFather). The query comes with the update; the rest from cache.
 func (h *Handlers) onChosen(cr *tg.ChosenInlineResult) {
 	h.touchCore(&cr.From, nil) // a user sent a result → presence for this bot
-	if h.store == nil {
+	if h.store == nil || strings.HasPrefix(cr.ResultID, noticePrefix) {
 		return
 	}
 	var m resultMeta
@@ -328,7 +394,13 @@ func (h *Handlers) editPanel(ctx context.Context, chatID, msgID int64, text stri
 	}
 }
 
+// callbackAnswerTimeout bounds the answer to a button. Telegram takes none after
+// a few seconds, and waiting out a rate limit would only hold a worker.
+const callbackAnswerTimeout = 10 * time.Second
+
 func (h *Handlers) answerCB(ctx context.Context, id, text string, alert bool) {
+	ctx, cancel := context.WithTimeout(ctx, callbackAnswerTimeout)
+	defer cancel()
 	if alert {
 		_ = h.api.AnswerCallbackQueryAlert(ctx, id, text)
 		return
@@ -337,6 +409,8 @@ func (h *Handlers) answerCB(ctx context.Context, id, text string, alert bool) {
 }
 
 func (h *Handlers) answerCBURL(ctx context.Context, id, url string) {
+	ctx, cancel := context.WithTimeout(ctx, callbackAnswerTimeout)
+	defer cancel()
 	_ = h.api.AnswerCallbackQueryURL(ctx, id, url)
 }
 
@@ -362,7 +436,7 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 		case "start":
 			lang := h.onStart(ctx, msg.From)
 			t, kb := homePanel(lang, h.botUsername, h.vidoBotUsername, msg.From.ID, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "search":
 			// "/search <query>" runs a full grid search right here (the main way to
 			// search in groups). With no query, offer a one-tap inline-search button.
@@ -371,32 +445,32 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 				kb := &tg.InlineKeyboardMarkup{InlineKeyboard: [][]tg.InlineKeyboardButton{
 					{{Text: i18n.T(lang, "btn.search"), SwitchInlineQueryCurrentChat: strptr("")}},
 				}}
-				h.sendPanel(ctx, msg.Chat.ID, i18n.T(lang, "search.usage", "bot", h.botUsername), kb)
+				h.sendPanel(ctx, msg, i18n.T(lang, "search.usage", "bot", h.botUsername), kb)
 				return
 			}
 			source := "group"
 			if !inGroup {
 				source = "dm"
 			}
-			h.runGridSearch(ctx, msg.Chat.ID, msg.MessageThreadID, msg.From, arg, source)
+			h.runGridSearch(ctx, msg.Chat.ID, topicOf(msg), msg.From, arg, source)
 		case "help":
 			lang := h.langResolve(ctx, msg.From)
 			t, kb := infoPanel(lang, msg.From.ID, inGroup, "help.title", "help.body", "bot", h.botUsername)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "stats":
 			lang := h.langResolve(ctx, msg.From)
 			st, updated := h.statsView(ctx, msg.From.ID, false)
 			t, kb := statsPanel(lang, msg.From.ID, st, false, updated, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		case "about":
 			lang := h.langResolve(ctx, msg.From)
 			t, kb := aboutPanel(lang, msg.From.ID, inGroup)
-			h.sendPanel(ctx, msg.Chat.ID, t, kb)
+			h.sendPanel(ctx, msg, t, kb)
 		default:
 			// Unknown command: nudge in private chats only (don't spam groups).
 			if !inGroup {
 				lang := h.langResolve(ctx, msg.From)
-				h.reply(ctx, msg.Chat.ID, i18n.T(lang, "cmd.unknown"))
+				h.sendPanel(ctx, msg, i18n.T(lang, "cmd.unknown"), nil)
 			}
 		}
 		return
@@ -407,24 +481,24 @@ func (h *Handlers) onMessage(ctx context.Context, msg *tg.Message) {
 	if inGroup {
 		return
 	}
-	h.runGridSearch(ctx, msg.Chat.ID, msg.MessageThreadID, msg.From, text, "dm")
+	h.runGridSearch(ctx, msg.Chat.ID, topicOf(msg), msg.From, text, "dm")
 }
 
-func (h *Handlers) sendPanel(ctx context.Context, chatID int64, text string, kb *tg.InlineKeyboardMarkup) {
-	if _, err := h.api.SendMessage(ctx, chatID, text, kb); err != nil {
+// sendPanel answers msg where it was written, forum topic included.
+func (h *Handlers) sendPanel(ctx context.Context, msg *tg.Message, text string, kb *tg.InlineKeyboardMarkup) {
+	if _, err := h.api.SendReply(ctx, msg.Chat.ID, 0, topicOf(msg), text, kb); err != nil && ctx.Err() == nil {
 		h.log.Warn("sendMessage (panel) failed", "err", err)
 	}
 }
 
-func (h *Handlers) reply(ctx context.Context, chatID int64, text string) {
-	h.replyThread(ctx, chatID, 0, text)
-}
-
-// replyThread is reply scoped to a forum topic (threadID 0 outside topic groups).
-func (h *Handlers) replyThread(ctx context.Context, chatID int64, threadID int, text string) {
-	if _, err := h.api.SendReply(ctx, chatID, 0, threadID, text, nil); err != nil {
-		h.log.Warn("sendMessage failed", "err", err)
+// topicOf returns the forum topic a message is in, or 0. Telegram also puts a
+// thread id on a reply chain in an ordinary supergroup, and refuses anything
+// addressed to that.
+func topicOf(msg *tg.Message) int {
+	if !msg.IsTopicMessage {
+		return 0
 	}
+	return msg.MessageThreadID
 }
 
 // ---- language + analytics helpers ----
@@ -435,8 +509,8 @@ func (h *Handlers) langCached(u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	return i18n.Resolve(u.LanguageCode)
 }
@@ -450,7 +524,7 @@ func (h *Handlers) coreUserLang(ctx context.Context, u *tg.User) (string, bool) 
 	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if l, ok := h.core.EffectiveLanguage(c, u.ID, nil, core.ScopeUser); ok {
-		h.langCache.Store(u.ID, l)
+		h.langCache.Add(u.ID, l)
 		return l, true
 	}
 	return "", false
@@ -464,14 +538,18 @@ func (h *Handlers) langResolve(ctx context.Context, u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	if l, ok := h.coreUserLang(ctx, u); ok {
 		return l
 	}
 	l := i18n.Resolve(u.LanguageCode)
-	h.langCache.Store(u.ID, l)
+	if ctx.Err() == nil {
+		// A lookup cut short by the next keystroke says nothing about the user's
+		// choice. Remembering the hint then would hide the saved language.
+		h.langCache.Add(u.ID, l)
+	}
 	return l
 }
 
@@ -481,8 +559,8 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 	if u == nil {
 		return i18n.DefaultLang
 	}
-	if v, ok := h.langCache.Load(u.ID); ok {
-		return v.(string)
+	if l, ok := h.langCache.Get(u.ID); ok {
+		return l
 	}
 	if l, ok := h.coreUserLang(ctx, u); ok {
 		return l
@@ -496,7 +574,7 @@ func (h *Handlers) onStart(ctx context.Context, u *tg.User) string {
 // core. source distinguishes an explicit pick (SourceManual) from auto-detection
 // (SourceAuto) — manual wins cross-bot conflicts.
 func (h *Handlers) setLanguage(userID int64, code, source string) {
-	h.langCache.Store(userID, code)
+	h.langCache.Add(userID, code)
 	if h.core == nil {
 		return
 	}
@@ -522,7 +600,7 @@ func (h *Handlers) clearLanguage(ctx context.Context, userID int64) {
 	}
 	// Forget the cached value last: dropping it before the delete has landed
 	// would let a concurrent lookup re-cache the very choice we are removing.
-	h.langCache.Delete(userID)
+	h.langCache.Remove(userID)
 }
 
 // statsView returns the stats to render plus an "updated HH:MM" label. It serves
@@ -550,7 +628,10 @@ func (h *Handlers) statsView(ctx context.Context, userID int64, global bool) (db
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	now := time.Now()
-	st := h.fetchStats(c, key, global)
+	st, ok := h.fetchStats(c, key, global)
+	if !ok {
+		return st, "" // nothing to show, and nothing worth keeping
+	}
 	h.statsCache.put(key, st, now)
 	return st, kyivFmt(now)
 }
@@ -565,18 +646,21 @@ func (h *Handlers) refreshStatsAsync(key int64, global bool) {
 		defer h.statsCache.endRefresh(key)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		h.statsCache.put(key, h.fetchStats(ctx, key, global), time.Now())
+		if st, ok := h.fetchStats(ctx, key, global); ok {
+			h.statsCache.put(key, st, time.Now())
+		}
 	}()
 }
 
-// fetchStats runs the actual DB queries (key 0 = global).
-func (h *Handlers) fetchStats(ctx context.Context, key int64, global bool) db.Stats {
+// fetchStats runs the actual DB queries (key 0 = global). ok is false when they
+// did not all finish: the zeros they leave must not replace a good snapshot.
+func (h *Handlers) fetchStats(ctx context.Context, key int64, global bool) (st db.Stats, ok bool) {
 	if global {
-		st, _ := h.store.GlobalStats(ctx)
-		return st
+		st, ok = h.store.GlobalStats(ctx)
+	} else {
+		st, ok = h.store.UserStats(ctx, key)
 	}
-	st, _ := h.store.UserStats(ctx, key)
-	return st
+	return st, ok && ctx.Err() == nil
 }
 
 // touchCore records identity + presence (+ the Telegram language hint) in the
@@ -694,7 +778,7 @@ func encodeOffset(page int) string { return strconv.Itoa(page) }
 func emptyResult(lang, q string) []tg.InlineQueryResult {
 	return []tg.InlineQueryResult{
 		tg.InlineQueryResultArticle{
-			ID:                  "empty",
+			ID:                  noticePrefix + "empty",
 			Title:               i18n.T(lang, "search.empty_title", "query", q),
 			Description:         i18n.T(lang, "help.hint"),
 			InputMessageContent: tg.InputTextMessageContent{MessageText: i18n.T(lang, "help.hint")},

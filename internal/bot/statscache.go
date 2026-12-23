@@ -4,6 +4,8 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2/expirable"
+
 	"searchy/internal/db"
 )
 
@@ -16,11 +18,15 @@ import (
 // Key convention: a Telegram user id (always > 0) for personal stats, and 0 for
 // the shared global snapshot.
 type statsCache struct {
+	snaps *lru.LRU[int64, statsSnap] // bounded, and without expiry: stale is served
+	ttl   time.Duration
+
 	mu       sync.Mutex
-	snaps    map[int64]statsSnap
 	inflight map[int64]bool
-	ttl      time.Duration
 }
+
+// maxStatsSnaps bounds the snapshots to the users who opened /stats lately.
+const maxStatsSnaps = 1024
 
 type statsSnap struct {
 	st        db.Stats
@@ -30,7 +36,7 @@ type statsSnap struct {
 
 func newStatsCache(ttl time.Duration) *statsCache {
 	return &statsCache{
-		snaps:    make(map[int64]statsSnap),
+		snaps:    lru.NewLRU[int64, statsSnap](maxStatsSnaps, nil, 0),
 		inflight: make(map[int64]bool),
 		ttl:      ttl,
 	}
@@ -39,17 +45,12 @@ func newStatsCache(ttl time.Duration) *statsCache {
 // get returns the cached snapshot (even if expired, so it can be served stale)
 // and whether one exists.
 func (c *statsCache) get(key int64) (statsSnap, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.snaps[key]
-	return s, ok
+	return c.snaps.Get(key)
 }
 
 // put stores a freshly computed snapshot, stamping its compute time and expiry.
 func (c *statsCache) put(key int64, st db.Stats, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.snaps[key] = statsSnap{st: st, updatedAt: now, expiresAt: now.Add(c.ttl)}
+	c.snaps.Add(key, statsSnap{st: st, updatedAt: now, expiresAt: now.Add(c.ttl)})
 }
 
 // beginRefresh claims the right to refresh key, returning false if a refresh is
