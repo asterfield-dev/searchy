@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -319,10 +320,10 @@ func dimensions(widthRaw, heightRaw json.RawMessage, resolution string) (int, in
 	parts := strings.SplitN(resolution, "x", 2)
 	if len(parts) == 2 {
 		if width <= 0 {
-			width, _ = strconv.Atoi(parts[0])
+			width = atoi(parts[0])
 		}
 		if height <= 0 {
-			height, _ = strconv.Atoi(parts[1])
+			height = atoi(parts[1])
 		}
 	}
 	return max(width, 0), max(height, 0)
@@ -340,10 +341,20 @@ func rawInt(raw json.RawMessage) int {
 	}
 	var value string
 	if err := json.Unmarshal(raw, &value); err == nil {
-		n, _ := strconv.Atoi(strings.TrimSpace(value))
-		return n
+		return atoi(strings.TrimSpace(value))
 	}
 	return 0
+}
+
+// atoi returns 0 for anything that is not an int. strconv.Atoi alone returns
+// the largest int for a number out of range, and a width that size overflows
+// every width*height that follows.
+func atoi(value string) int {
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func hashID(value string) string {
@@ -408,7 +419,34 @@ func validURL(raw string) bool {
 		}
 	}
 	u, err := url.Parse(raw)
-	return err == nil && u.User == nil && u.Host != "" && strings.Contains(u.Hostname(), ".")
+	if err != nil || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return false
+	}
+	return publicHostname(strings.ToLower(u.Hostname()))
+}
+
+// publicHostname accepts dotted DNS names only. These URLs are fetched by
+// Telegram and by the bot's own cover downloader, so an address or an internal
+// name in a search result must not turn into a request inside our network.
+func publicHostname(host string) bool {
+	dot := strings.LastIndexByte(host, '.')
+	if dot <= 0 || dot == len(host)-1 {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	// Resolvers also read 127.1, 0177.0.0.1 and 0x7f.1 as IPv4. No top-level
+	// domain starts with a digit, so the last label tells them from a name.
+	last := host[dot+1:]
+	if last[0] >= '0' && last[0] <= '9' {
+		return false
+	}
+	switch last {
+	case "local", "localhost", "internal", "lan", "home", "onion", "test", "invalid":
+		return false
+	}
+	return true
 }
 
 func host(raw string) string {
