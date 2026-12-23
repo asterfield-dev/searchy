@@ -197,6 +197,12 @@ restart does not lose the specific error. searchy retries both the operation ACK
 and the final bridge commit on short Core failures without resending Telegram
 media.
 
+On SIGTERM the workers claim nothing more. New operations of the current job may
+start for 6 seconds, a send may finish within 12 and its record within 18; `main`
+waits 20 before it closes the pools, and the compose files allow the container 30.
+A job with operations left gets a 30 second lease, so the next process goes on
+from there. A send cut off at the limit ends as delivery unknown.
+
 The bridge pool is initialized without requiring core-postgres to be reachable
 at that exact startup instant. pgx reconnects lazily; health stays `degraded`
 while core is down and returns to `ok` without restarting searchy.

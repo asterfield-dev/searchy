@@ -40,8 +40,12 @@ enabled for the bot in BotFather (`/setinline`) or these updates never arrive.
 - Telegram clients send an inline query 400ms after the last keystroke, so
   searchy does not wait again; `DEBOUNCE_DELAY` can add a delay. A newer query
   cancels the older one. Scrolling is never delayed.
-- Picker tiles load a light preview (`thumbnail_url`), while the picked image is
-  sent from `photo_url` in full quality.
+- Picker tiles load a light preview (`thumbnail_url`). The picked image is sent
+  from `photo_url`: the full-size original once searchy has checked that Telegram
+  would take it, the provider's preview before that. The first page of a search
+  nobody could prepare mostly has previews, later pages mostly originals.
+- Every card is checked before the answer goes out, whichever backend found it.
+  Telegram refuses a whole answer for one bad URL or a repeated id.
 - An empty query returns a short prompt; a query with no results returns a single
   "nothing found" article.
 
@@ -78,8 +82,12 @@ The grid has:
 - a nav row (previous / next 10), and
 - a Close button.
 
+A page is sent once every cover has arrived, or half a second after seven in ten
+have; a missing cover leaves an empty tile. The next page is drawn meanwhile.
 Paging edits the grid image in place. Tapping a number sends that item full: an
 image as a photo, a video as a cover card with the same Open/Download buttons.
+For an image searchy downloads the original, and sends the preview if that takes
+more than four seconds or is not something Telegram accepts.
 Grid buttons are **shared** — in a group, anyone can page or open an item, so
 there is no per-user ownership check on them.
 
