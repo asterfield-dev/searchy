@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ type fakePostgres struct {
 
 	mu         sync.Mutex
 	statements []string
+	messages   []string // as they arrived: a batch is one message
 }
 
 var errHang = errors.New("never answer")
@@ -81,43 +83,73 @@ func (db *fakePostgres) serve(conn net.Conn) {
 			continue
 		}
 		db.mu.Lock()
-		db.statements = append(db.statements, query.String)
+		db.messages = append(db.messages, query.String)
 		db.mu.Unlock()
-		row, err := db.answer(query.String)
-		switch {
-		case errors.Is(err, errHang):
-			<-db.closed
-			return
-		case err != nil:
-			backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: err.Error()})
-		case row != nil:
-			fields := make([]pgproto3.FieldDescription, len(row))
-			values := make([][]byte, len(row))
-			for i, value := range row {
-				fields[i] = pgproto3.FieldDescription{Name: []byte("c"), DataTypeOID: pgtype.TextOID, DataTypeSize: -1, TypeModifier: -1}
-				switch value {
-				case "":
-				case "true", "false":
-					fields[i].DataTypeOID = pgtype.BoolOID
-					values[i] = []byte(value[:1])
-				case "{}":
-					fields[i].DataTypeOID = pgtype.TextArrayOID
-					values[i] = []byte(value)
-				default:
-					if strings.Trim(value, "0123456789") == "" {
-						fields[i].DataTypeOID = pgtype.Int8OID
-					}
-					values[i] = []byte(value)
-				}
+		for _, statement := range splitStatements(query.String) {
+			db.mu.Lock()
+			db.statements = append(db.statements, statement)
+			db.mu.Unlock()
+			row, err := db.answer(statement)
+			if errors.Is(err, errHang) {
+				<-db.closed
+				return
 			}
-			backend.Send(&pgproto3.RowDescription{Fields: fields})
-			backend.Send(&pgproto3.DataRow{Values: values})
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
-		default:
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+			if err != nil {
+				// The message is one transaction: nothing after this runs.
+				backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: err.Error()})
+				break
+			}
+			sendRow(backend, row)
 		}
 		backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	}
+}
+
+func sendRow(backend *pgproto3.Backend, row []string) {
+	if row == nil {
+		backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+		return
+	}
+	fields := make([]pgproto3.FieldDescription, len(row))
+	values := make([][]byte, len(row))
+	for i, value := range row {
+		fields[i] = pgproto3.FieldDescription{Name: []byte("c"), DataTypeOID: pgtype.TextOID, DataTypeSize: -1, TypeModifier: -1}
+		switch value {
+		case "":
+		case "true", "false":
+			fields[i].DataTypeOID = pgtype.BoolOID
+			values[i] = []byte(value[:1])
+		case "{}":
+			fields[i].DataTypeOID = pgtype.TextArrayOID
+			values[i] = []byte(value)
+		default:
+			if strings.Trim(value, "0123456789") == "" {
+				fields[i].DataTypeOID = pgtype.Int8OID
+			}
+			values[i] = []byte(value)
+		}
+	}
+	backend.Send(&pgproto3.RowDescription{Fields: fields})
+	backend.Send(&pgproto3.DataRow{Values: values})
+	backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+}
+
+// splitStatements cuts a simple query at the semicolons outside its literals.
+func splitStatements(sql string) []string {
+	var out []string
+	quoted, start := false, 0
+	for i, r := range sql + ";" {
+		switch {
+		case r == '\'':
+			quoted = !quoted
+		case r == ';' && !quoted:
+			if statement := strings.TrimSpace(sql[start:i]); statement != "" {
+				out = append(out, statement)
+			}
+			start = i + 1
+		}
+	}
+	return out
 }
 
 // count reports how many statements so far contain part.
@@ -127,6 +159,31 @@ func (db *fakePostgres) count(part string) int {
 	n := 0
 	for _, statement := range db.statements {
 		if strings.Contains(statement, part) {
+			n++
+		}
+	}
+	return n
+}
+
+// find returns the last statement so far that contains part.
+func (db *fakePostgres) find(part string) string {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for _, statement := range slices.Backward(db.statements) {
+		if strings.Contains(statement, part) {
+			return statement
+		}
+	}
+	return ""
+}
+
+// roundTrips reports how many messages so far contain part.
+func (db *fakePostgres) roundTrips(part string) int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	n := 0
+	for _, message := range db.messages {
+		if strings.Contains(message, part) {
 			n++
 		}
 	}
