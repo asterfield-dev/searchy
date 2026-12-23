@@ -20,6 +20,8 @@ services:
   bot:
     image: ${SEARCHY_IMAGE:?SEARCHY_IMAGE must be an immutable GHCR reference}
     container_name: searchy-bot
+    # A burst of eight grids and 32 full-size picks peaked at 77 MB.
+    mem_limit: 256m
     env_file:
       - ./.env
     environment:
