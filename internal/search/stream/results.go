@@ -115,6 +115,7 @@ func boundedResults(in []search.MediaResult, limit int) []search.MediaResult {
 		r.MediaURL = boundedURL(r.MediaURL)
 		r.ThumbURL = boundedURL(r.ThumbURL)
 		r.TileURL = boundedURL(r.TileURL)
+		r.OriginalURL = boundedURL(r.OriginalURL)
 		r.PageURL = boundedURL(r.PageURL)
 		r.Engine = boundedString(r.Engine, 128)
 		r.MIMEType = boundedString(r.MIMEType, 128)

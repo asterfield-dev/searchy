@@ -56,6 +56,12 @@ type Suggester interface {
 	Suggest(ctx context.Context, query, language string) ([]string, error)
 }
 
+// PhotoChecker reports whether Telegram could send the JPEG at a URL found on
+// the web, and its real size. It downloads only as much as that takes.
+type PhotoChecker interface {
+	CheckPhoto(ctx context.Context, url string) (width, height int, ok bool)
+}
+
 // AheadSource marks a source that tolerates guesses. Sources that rate-limit
 // after a handful of requests stay out of speculative work.
 type AheadSource interface {
